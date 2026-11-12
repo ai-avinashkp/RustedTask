@@ -1,0 +1,24 @@
+[package]
+name = "rustedtask"
+version.workspace = true
+edition.workspace = true
+description = "RustedTask — a portable kanban task tracker built with GPUI"
+authors = ["RustedTask"]
+license = "PolyForm-Noncommercial-1.0.0"
+
+[package.metadata.wix]
+# Skip the EULA dialog in the installer (no bundled license RTF).
+eula = false
+
+[[bin]]
+name = "RustedTask"
+path = "src/main.rs"
+
+[dependencies]
+rustedtask-core = { path = "../core" }
+gpui = "0.2.2"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+unicode-segmentation = "1"
+
+[build-dependencies]
+winresource = "0.1"

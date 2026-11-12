@@ -1,0 +1,146 @@
+<?xml version='1.0' encoding='windows-1252'?>
+<!--
+  RustedTask installer, built with `cargo wix -p rustedtask` (see PACKAGING.md).
+
+  Per-user install into %LOCALAPPDATA%\Programs\RustedTask, deliberately NOT
+  Program Files: RustedTask keeps its data in a `storage\` folder next to the
+  running executable (crates/core/src/storage.rs), and a standard user can't
+  write under Program Files. Installing per-user keeps that folder writable,
+  needs no UAC prompt, and leaves `storage\` (created at runtime, so never
+  tracked by the installer) untouched across upgrades and uninstalls.
+
+  Variables supplied by cargo-wix: Version, CargoTargetBinDir, etc.
+-->
+
+<?define AssetsDir = "$(sys.SOURCEFILEDIR)..\..\..\assets" ?>
+
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+
+    <Product
+        Id='*'
+        Name='RustedTask'
+        UpgradeCode='7D453038-87E5-403F-BEAB-F7B3278FC494'
+        Manufacturer='RustedTask'
+        Language='1033'
+        Codepage='1252'
+        Version='$(var.Version)'>
+
+        <Package Id='*'
+            Keywords='Installer'
+            Description='RustedTask — a portable kanban task tracker built with GPUI'
+            Manufacturer='RustedTask'
+            InstallerVersion='450'
+            Languages='1033'
+            Compressed='yes'
+            InstallScope='perUser'
+            InstallPrivileges='limited'
+            SummaryCodepage='1252'
+            />
+
+        <!--
+          AllowSameVersionUpgrades: a rebuilt MSI with an unchanged version
+          (new ProductCode, same Version) replaces the installed copy instead
+          of installing side by side as a second Add/Remove Programs entry.
+        -->
+        <MajorUpgrade
+            AllowSameVersionUpgrades='yes'
+            Schedule='afterInstallInitialize'
+            DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
+
+        <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
+        <Property Id='DiskPrompt' Value='RustedTask Installation'/>
+
+        <!--
+          Everything below lives in the user profile, so per ICE38/ICE64 each
+          component uses an HKCU registry value as its KeyPath and every
+          directory it creates has a matching RemoveFolder (which only removes
+          a folder once it's empty — so `storage\` and the shared `Programs`
+          folder survive).
+        -->
+        <Directory Id='TARGETDIR' Name='SourceDir'>
+            <Directory Id='LocalAppDataFolder'>
+                <Directory Id='UserProgramsFolder' Name='Programs'>
+                    <Directory Id='APPLICATIONFOLDER' Name='RustedTask'>
+                        <Component Id='binary0' Guid='8864B0CB-2B2A-4E13-93D2-8AB062AE9B08'>
+                            <File
+                                Id='exe0'
+                                Name='RustedTask.exe'
+                                DiskId='1'
+                                Source='$(var.CargoTargetBinDir)\RustedTask.exe'/>
+                            <RemoveFolder Id='RemoveAppFolder' Directory='APPLICATIONFOLDER' On='uninstall'/>
+                            <RemoveFolder Id='RemoveUserPrograms' Directory='UserProgramsFolder' On='uninstall'/>
+                            <RegistryValue Root='HKCU' Key='Software\RustedTask' Name='binary' Type='integer' Value='1' KeyPath='yes'/>
+                        </Component>
+                    </Directory>
+                </Directory>
+            </Directory>
+
+            <!-- Start-menu shortcut. -->
+            <Directory Id='ProgramMenuFolder'>
+                <Directory Id='ApplicationProgramsFolder' Name='RustedTask'>
+                    <Component Id='ApplicationShortcut' Guid='66B8F84F-6B90-449D-9C81-02E11D621F0E'>
+                        <Shortcut Id='AppStartMenuShortcut'
+                            Name='RustedTask'
+                            Description='RustedTask — kanban task tracker'
+                            Target='[APPLICATIONFOLDER]RustedTask.exe'
+                            WorkingDirectory='APPLICATIONFOLDER'
+                            Icon='ProductICO'/>
+                        <RemoveFolder Id='CleanUpShortCut' Directory='ApplicationProgramsFolder' On='uninstall'/>
+                        <RegistryValue Root='HKCU' Key='Software\RustedTask' Name='startmenu' Type='integer' Value='1' KeyPath='yes'/>
+                    </Component>
+                </Directory>
+            </Directory>
+
+            <!-- Optional desktop shortcut (its own feature, on by default). -->
+            <Directory Id='DesktopFolder'>
+                <Component Id='DesktopShortcut' Guid='E16B8FDE-D8FD-44F4-803E-60ACBA81C8A2'>
+                    <Shortcut Id='AppDesktopShortcut'
+                        Name='RustedTask'
+                        Description='RustedTask — kanban task tracker'
+                        Target='[APPLICATIONFOLDER]RustedTask.exe'
+                        WorkingDirectory='APPLICATIONFOLDER'
+                        Icon='ProductICO'/>
+                    <RegistryValue Root='HKCU' Key='Software\RustedTask' Name='desktop' Type='integer' Value='1' KeyPath='yes'/>
+                </Component>
+            </Directory>
+        </Directory>
+
+        <Feature
+            Id='Binaries'
+            Title='RustedTask'
+            Description='The RustedTask application and its Start-menu shortcut.'
+            Level='1'
+            AllowAdvertise='no'
+            Display='expand'
+            Absent='disallow'>
+
+            <ComponentRef Id='binary0'/>
+            <ComponentRef Id='ApplicationShortcut'/>
+
+            <Feature
+                Id='Desktop'
+                Title='Desktop shortcut'
+                Description='Add a RustedTask shortcut to the desktop.'
+                Level='1'
+                AllowAdvertise='no'
+                Absent='allow'>
+                <ComponentRef Id='DesktopShortcut'/>
+            </Feature>
+        </Feature>
+
+        <SetProperty Id='ARPINSTALLLOCATION' Value='[APPLICATIONFOLDER]' After='CostFinalize'/>
+
+        <!-- Icon shown in Add/Remove Programs and on the shortcuts. -->
+        <Icon Id='ProductICO' SourceFile='$(var.AssetsDir)\icon.ico'/>
+        <Property Id='ARPPRODUCTICON' Value='ProductICO'/>
+
+        <UI>
+            <UIRef Id='WixUI_FeatureTree'/>
+            <!-- Skip the license dialog: Welcome goes straight to feature selection. -->
+            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='CustomizeDlg' Order='99'>1</Publish>
+            <Publish Dialog='CustomizeDlg' Control='Back' Event='NewDialog' Value='WelcomeDlg' Order='99'>1</Publish>
+        </UI>
+
+    </Product>
+
+</Wix>

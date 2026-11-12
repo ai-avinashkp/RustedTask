@@ -1,0 +1,15 @@
+# Build output
+/target/
+
+# Release artifacts (MSI, portable exe) — publish via GitHub Releases instead
+/dist/
+
+# Local tooling / per-machine config
+/.claude/
+/.cargo/
+
+# Runtime data written next to the exe (if run from the repo root)
+storage/
+
+# Local planning notes
+/implementation.md
