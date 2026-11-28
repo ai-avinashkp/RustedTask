@@ -8,7 +8,7 @@ use gpui::{
     anchored, deferred, div, point, prelude::*, px, rgb, rgba, Context, Corner, CursorStyle, DragMoveEvent, Entity,
     MouseButton, MouseDownEvent, SharedString, Window,
 };
-use rustedtask_core::model::{Task, TaskStatus, PRESET_COLORS};
+use rustedtask_core::model::{Task, TaskStatus, TaskTemplate, PRESET_COLORS};
 
 use crate::settings::AppSettings;
 use crate::state::TasksStore;
@@ -100,6 +100,10 @@ struct TaskDialogState {
     end_hour_open: bool,
     end_minute_open: bool,
     end_meridiem_open: bool,
+    /// Editing a default task (`TaskTemplate`) rather than a day's task:
+    /// `editing_id` then names a template, and the "Repeat daily" toggle shows.
+    is_template: bool,
+    daily: bool,
 }
 
 impl TaskDialogState {
@@ -203,6 +207,8 @@ pub struct TaskBoardView {
     drag_over_status: Option<TaskStatus>,
     drag_hover_index: Option<usize>,
     // --- date picker (see `views::date_picker`) ---
+    /// The "Default tasks" manager dialog.
+    defaults_open: bool,
     pub(super) date_picker_open: bool,
     /// (year, month) currently displayed in the popover grid — independent of
     /// the selected date, since the user can browse without picking.
@@ -225,6 +231,7 @@ impl TaskBoardView {
             confirm_reopen: None,
             drag_over_status: None,
             drag_hover_index: None,
+            defaults_open: false,
             date_picker_open: false,
             date_picker_view: (today.year(), today.month()),
             month_dots_cache: std::collections::HashMap::new(),
@@ -237,49 +244,34 @@ impl TaskBoardView {
 
     // --- dialog lifecycle --------------------------------------------
 
-    fn open_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shared by every way the task dialog opens: `editing_id` is None for a
+    /// new item; `seed` is (title, start pill, end pill, priority, color, daily).
+    fn open_dialog(
+        &mut self,
+        editing_id: Option<String>,
+        is_template: bool,
+        seed: Option<(&str, &str, &str, u8, &str, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let palette = self.palette(cx);
-        let title_field = cx.new(|cx| TextField::new(cx, "What needs to be done?", 140, palette));
-        cx.observe(&title_field, |_, _, cx| cx.notify()).detach();
-        let focus_handle = title_field.read(cx).focus_handle.clone();
-        let (end_hour, end_is_pm) = bump_hour(9, false);
-        self.dialog = Some(TaskDialogState {
-            editing_id: None,
-            title_field,
-            hour: 9,
-            minute_idx: 0,
-            is_pm: false,
-            end_hour,
-            end_minute_idx: 0,
-            end_is_pm,
-            priority: 5,
-            color: PRESET_COLORS[0].to_string(),
-            hour_open: false,
-            minute_open: false,
-            meridiem_open: false,
-            end_hour_open: false,
-            end_minute_open: false,
-            end_meridiem_open: false,
-        });
-        window.focus(&focus_handle);
-        cx.notify();
-    }
-
-    fn open_edit_task(&mut self, task: &Task, window: &mut Window, cx: &mut Context<Self>) {
-        let palette = self.palette(cx);
-        let (hour, minute_idx, is_pm) = parse_time_pill(&task.time_pill);
-        let (end_hour, end_minute_idx, end_is_pm) = if task.end_time_pill.is_empty() {
+        let (title, start, end, priority, color, daily) =
+            seed.unwrap_or(("", "09:00 AM", "", 5, PRESET_COLORS[0], false));
+        let (hour, minute_idx, is_pm) = parse_time_pill(start);
+        let (end_hour, end_minute_idx, end_is_pm) = if end.is_empty() {
             let (h, pm) = bump_hour(hour, is_pm);
             (h, minute_idx, pm)
         } else {
-            parse_time_pill(&task.end_time_pill)
+            parse_time_pill(end)
         };
         let title_field = cx.new(|cx| TextField::new(cx, "What needs to be done?", 140, palette));
-        title_field.update(cx, |f, cx| f.set_text(&task.title, cx));
+        if !title.is_empty() {
+            title_field.update(cx, |f, cx| f.set_text(title, cx));
+        }
         cx.observe(&title_field, |_, _, cx| cx.notify()).detach();
         let focus_handle = title_field.read(cx).focus_handle.clone();
         self.dialog = Some(TaskDialogState {
-            editing_id: Some(task.id.clone()),
+            editing_id,
             title_field,
             hour,
             minute_idx,
@@ -287,17 +279,37 @@ impl TaskBoardView {
             end_hour,
             end_minute_idx,
             end_is_pm,
-            priority: task.priority,
-            color: task.color.clone(),
+            priority,
+            color: color.to_string(),
             hour_open: false,
             minute_open: false,
             meridiem_open: false,
             end_hour_open: false,
             end_minute_open: false,
             end_meridiem_open: false,
+            is_template,
+            daily,
         });
         window.focus(&focus_handle);
         cx.notify();
+    }
+
+    fn open_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dialog(None, false, None, window, cx);
+    }
+
+    fn open_edit_task(&mut self, task: &Task, window: &mut Window, cx: &mut Context<Self>) {
+        let seed = (task.title.as_str(), task.time_pill.as_str(), task.end_time_pill.as_str(), task.priority, task.color.as_str(), false);
+        self.open_dialog(Some(task.id.clone()), false, Some(seed), window, cx);
+    }
+
+    fn open_new_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dialog(None, true, None, window, cx);
+    }
+
+    fn open_edit_template(&mut self, t: &TaskTemplate, window: &mut Window, cx: &mut Context<Self>) {
+        let seed = (t.title.as_str(), t.time_pill.as_str(), t.end_time_pill.as_str(), t.priority, t.color.as_str(), t.daily);
+        self.open_dialog(Some(t.id.clone()), true, Some(seed), window, cx);
     }
 
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
@@ -315,11 +327,12 @@ impl TaskBoardView {
         let time_pill = dialog.time_pill(TimeSlot::Start);
         let end_time_pill = dialog.time_pill(TimeSlot::End);
         let store = self.store.clone();
-        match dialog.editing_id {
-            Some(id) => {
-                store.update(cx, |s, cx| s.update_task(&id, title, time_pill, end_time_pill, dialog.priority, dialog.color, cx))
-            }
-            None => store.update(cx, |s, cx| s.add_task(title, time_pill, end_time_pill, dialog.priority, dialog.color, cx)),
+        let (priority, color, daily) = (dialog.priority, dialog.color, dialog.daily);
+        match (dialog.is_template, dialog.editing_id) {
+            (false, Some(id)) => store.update(cx, |s, cx| s.update_task(&id, title, time_pill, end_time_pill, priority, color, cx)),
+            (false, None) => store.update(cx, |s, cx| s.add_task(title, time_pill, end_time_pill, priority, color, cx)),
+            (true, Some(id)) => store.update(cx, |s, cx| s.update_template(&id, title, time_pill, end_time_pill, color, daily, cx)),
+            (true, None) => store.update(cx, |s, cx| s.add_template(title, time_pill, end_time_pill, priority, color, daily, cx)),
         }
         cx.notify();
     }
@@ -384,6 +397,9 @@ impl TaskBoardView {
             self.close_dialog(cx);
         } else if self.confirm_move.is_some() || self.confirm_reopen.is_some() || self.confirm_delete.is_some() {
             self.cancel_confirms(cx);
+        } else if self.defaults_open {
+            self.defaults_open = false;
+            cx.notify();
         } else if self.date_picker_open {
             self.date_picker_open = false;
             cx.notify();
@@ -434,9 +450,8 @@ impl TaskBoardView {
             .border_color(gpui::transparent_black())
             .text_size(u(11.))
             .text_color(rgb(color))
-            .hover(move |s| s.bg(rgba(palette.border_soft)))
             .child(glyph.to_string());
-        palette.hover_outline(btn, accent)
+        palette.hover_fill_outline(btn, palette.border_soft, accent)
     }
 
     pub(super) fn neo_btn(&self, label: &str, primary: bool, palette: &Palette) -> gpui::Div {
@@ -456,6 +471,175 @@ impl TaskBoardView {
         } else {
             palette.hover_outline(palette.neo_raised_sm(base).text_color(rgb(palette.text)), palette.accent)
         }
+    }
+
+    fn checkbox(&self, checked: bool, palette: &Palette) -> gpui::Div {
+        let mut b = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(u(16.))
+            .rounded(u(4.))
+            .border_1()
+            .text_size(u(11.))
+            .font_weight(gpui::FontWeight::EXTRA_BOLD)
+            .text_color(rgb(0xffffff));
+        b = if checked {
+            b.bg(rgb(palette.accent)).border_color(rgb(palette.accent)).child("✓")
+        } else {
+            b.bg(rgb(palette.bg_sunken)).border_color(rgba(palette.border_contrast))
+        };
+        palette.hover_outline(b, palette.accent)
+    }
+
+    // --- default tasks dialog ----------------------------------------------
+
+    fn render_defaults_dialog(&self, palette: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let templates = self.store.read(cx).templates.clone();
+
+        let mut list = div().flex().flex_col().gap(u(5.));
+        if templates.is_empty() {
+            list = list.child(
+                div()
+                    .py(u(10.))
+                    .text_size(u(12.5))
+                    .text_color(rgb(palette.text_muted))
+                    .child("No default tasks yet. Add the ones you do often; tick Daily to have them added to Today's task every day."),
+            );
+        }
+        for t in templates {
+            let time_label =
+                if t.end_time_pill.is_empty() { t.time_pill.clone() } else { format!("{} – {}", t.time_pill, t.end_time_pill) };
+            let (id_add, id_daily, id_del) = (t.id.clone(), t.id.clone(), t.id.clone());
+            let daily = t.daily;
+            let edit_t = t.clone();
+
+            let daily_toggle = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(u(4.))
+                .cursor_pointer()
+                .text_size(u(11.5))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(if daily { palette.text } else { palette.text_muted }))
+                .child(self.checkbox(daily, palette))
+                .child("Daily")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.store.update(cx, |s, cx| s.set_template_daily(&id_daily, !daily, cx));
+                    }),
+                );
+
+            let row = palette
+                .neo_raised_sm(div())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(u(8.))
+                .px(u(8.))
+                .py(u(6.))
+                .border_l(u(4.))
+                .border_color(rgb(hex_to_rgb(&t.color)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(u(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(u(2.))
+                        .child(div().text_size(u(13.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(palette.text)).child(t.title.clone()))
+                        .child(div().text_size(u(11.)).text_color(rgb(palette.text_muted)).child(time_label)),
+                )
+                .child(daily_toggle)
+                .child(self.neo_btn("+ Add", false, palette).px(u(8.)).py(u(3.)).text_size(u(12.)).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.store.update(cx, |s, cx| s.add_template_to_selected_date(&id_add, cx));
+                    }),
+                ))
+                .child(self.icon_btn("✎", palette.text_muted, palette).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| this.open_edit_template(&edit_t, window, cx)),
+                ))
+                .child(self.icon_btn("🗑", palette.text_muted, palette).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.store.update(cx, |s, cx| s.delete_template(&id_del, cx));
+                    }),
+                ));
+            list = list.child(row);
+        }
+
+        let dialog_box = palette
+            .neo_raised(div())
+            .w(u(460.))
+            .max_w(gpui::relative(0.94))
+            .p(u(12.))
+            .flex()
+            .flex_col()
+            .gap(u(8.))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(u(16.)).font_weight(gpui::FontWeight::EXTRA_BOLD).text_color(rgb(palette.text)).child("Default tasks"))
+                            .child(
+                                div()
+                                    .text_size(u(11.5))
+                                    .text_color(rgb(palette.text_muted))
+                                    .child("+ Add puts a copy on the selected day."),
+                            ),
+                    )
+                    .child(self.icon_btn("✕", palette.text_muted, palette).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.defaults_open = false;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(div().id("defaults-list").max_h(u(320.)).overflow_y_scroll().child(list))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .mt(u(2.))
+                    .child(self.neo_btn("+ New default task", true, palette).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| this.open_new_template(window, cx)),
+                    ))
+                    .child(self.neo_btn("Close", false, palette).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.defaults_open = false;
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .cursor(CursorStyle::Arrow)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x0a0c1073))
+            .child(dialog_box)
     }
 
     fn column(
@@ -659,9 +843,12 @@ impl TaskBoardView {
             .text_size(u(12.5))
             .text_color(if selected { rgb(0xffffff) } else { rgb(palette.text) })
             .when(selected, |d| d.bg(rgb(palette.accent)))
-            .when(!selected, |d| d.hover(move |s| s.bg(rgba(palette.border_soft))))
             .child(label);
-        palette.hover_outline(option, if selected { palette.text } else { palette.accent })
+        if selected {
+            palette.hover_outline(option, palette.text)
+        } else {
+            palette.hover_fill_outline(option, palette.border_soft, palette.accent)
+        }
     }
 
     /// Renders one hour/minute/AM-PM trio — used for both the start-time and
@@ -806,7 +993,49 @@ impl TaskBoardView {
     fn render_task_dialog(&mut self, palette: &Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let dialog = self.dialog.as_ref()?;
         let is_edit = dialog.editing_id.is_some();
+        let is_template = dialog.is_template;
         let title_field = dialog.title_field.clone();
+        let heading = match (is_template, is_edit) {
+            (false, false) => "New task",
+            (false, true) => "Edit task",
+            (true, false) => "New default task",
+            (true, true) => "Edit default task",
+        };
+        let submit_label = match (is_template, is_edit) {
+            (false, false) => "Add task",
+            (true, false) => "Add default",
+            (_, true) => "Save changes",
+        };
+        let daily_row = is_template.then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(u(8.))
+                .cursor_pointer()
+                .child(self.checkbox(dialog.daily, palette))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_size(u(13.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(palette.text)).child("Repeat daily"))
+                        .child(
+                            div()
+                                .text_size(u(11.5))
+                                .text_color(rgb(palette.text_muted))
+                                .child("Added to Today's task automatically every day."),
+                        ),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        if let Some(d) = &mut this.dialog {
+                            d.daily = !d.daily;
+                        }
+                        cx.notify();
+                    }),
+                )
+        });
 
         let field_label = |text: &str, palette: &Palette| {
             div()
@@ -839,7 +1068,7 @@ impl TaskBoardView {
                             .text_size(u(16.))
                             .font_weight(gpui::FontWeight::EXTRA_BOLD)
                             .text_color(rgb(palette.text))
-                            .child(if is_edit { "Edit task" } else { "New task" }),
+                            .child(heading),
                     )
                     .child(self.icon_btn("✕", palette.text_muted, palette).on_mouse_down(
                         MouseButton::Left,
@@ -862,6 +1091,7 @@ impl TaskBoardView {
                     .child(self.render_time_field(dialog, TimeSlot::End, "end-time", palette, cx)),
             )
             .child(div().flex().flex_col().child(field_label("Card color", palette)).child(self.render_color_field(dialog, palette, cx)))
+            .children(daily_row)
             .child(
                 div()
                     .flex()
@@ -874,7 +1104,7 @@ impl TaskBoardView {
                         cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_dialog(cx)),
                     ))
                     .child(
-                        self.neo_btn(if is_edit { "Save changes" } else { "Add task" }, true, palette).on_mouse_down(
+                        self.neo_btn(submit_label, true, palette).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _: &MouseDownEvent, _, cx| this.submit_dialog(cx)),
                         ),
@@ -977,28 +1207,43 @@ impl Render for TaskBoardView {
         let pending_refs: Vec<&Task> = pending.iter().collect();
         let done_refs: Vec<&Task> = done.iter().collect();
 
-        let toolbar = {
-            let el = palette.neo_raised(div());
-            el.flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(u(8.))
-                .py(u(5.))
-                .child(self.render_date_picker(&palette, &selected_date, cx))
-                .child(self.neo_btn("+ New task", true, &palette).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, window, cx| this.open_new_task(window, cx)),
-                ))
-        };
+        // Flush with the window edges and borderless: it reads as a strip
+        // under the top bar rather than a floating card.
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(u(6.))
+            .px(u(8.))
+            .py(u(6.))
+            .bg(rgb(palette.bg_elevated))
+            .child(self.render_date_picker(&palette, &selected_date, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(u(6.))
+                    .child(self.neo_btn("☰ Default tasks", false, &palette).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.defaults_open = true;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.neo_btn("+ New task", true, &palette).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| this.open_new_task(window, cx)),
+                    )),
+            );
 
         let mut root = div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
-            .gap(u(5.))
-            .p(u(4.))
             .bg(rgb(palette.bg))
             .on_action(cx.listener(Self::handle_close_overlay))
             .on_action(cx.listener(Self::handle_submit_on_enter))
@@ -1010,10 +1255,16 @@ impl Render for TaskBoardView {
                     .flex()
                     .flex_row()
                     .gap(u(5.))
-                    .child(self.column("pending-col", "Today's task",TaskStatus::Pending, palette.accent, pending_refs, "No pending tasks. Add one to get started.", &palette, cx))
+                    .p(u(4.))
+                    .child(self.column("pending-col", "Today's task", TaskStatus::Pending, palette.accent, pending_refs, "No pending tasks. Add one to get started.", &palette, cx))
                     .child(self.column("done-col", "Done", TaskStatus::Done, palette.success, done_refs, "Nothing done yet this month.", &palette, cx)),
             );
 
+        // The defaults manager stays underneath while its own "new / edit
+        // default task" dialog is open on top of it.
+        if self.defaults_open {
+            root = root.child(self.render_defaults_dialog(&palette, cx));
+        }
         if let Some(dialog_overlay) = self.render_task_dialog(&palette, cx) {
             root = root.child(dialog_overlay);
         } else if self.confirm_move.is_some() {

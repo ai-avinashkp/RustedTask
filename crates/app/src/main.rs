@@ -12,7 +12,7 @@ mod text_field;
 mod theme;
 mod views;
 
-use gpui::{prelude::*, px, size, App, Application, Bounds, KeyBinding, WindowBounds, WindowOptions};
+use gpui::{prelude::*, px, size, App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions};
 use rustedtask_core::{model::WindowState, storage};
 
 use root::{RootView, ToggleTheme, ZoomIn, ZoomOut, ZoomReset};
@@ -89,6 +89,8 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
+                    // Shown in the native title bar, next to the app icon.
+                    titlebar: Some(TitlebarOptions { title: Some("RustedTask".into()), ..Default::default() }),
                     ..Default::default()
                 },
                 |window, cx| cx.new(|cx| RootView::new(window, cx)),

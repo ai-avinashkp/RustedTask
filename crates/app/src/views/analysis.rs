@@ -1,13 +1,12 @@
-//! `AnalysisPageView` — GPUI port of `AnalysisPage.tsx` + the three
-//! `components/analysis/*` charts. The priority "donut" becomes a stacked
-//! horizontal bar (a deliberate scope call — gpui's `Path` has no arc
-//! primitive, so a true conic ring would mean hand-rolling bezier-approximated
-//! arcs for one decorative chart).
+//! `AnalysisPageView` — GPUI port of `AnalysisPage.tsx`: a flush strip of
+//! headline stats, the monthly heatmap card, then per-range completed /
+//! pending / total cards with a pie chart (drawn on a `canvas` as polygon
+//! fans), and the priority breakdown as a stacked bar.
 
 use chrono::{Datelike, NaiveDate};
-use gpui::{div, prelude::*, rgb, rgba, Context, MouseButton, MouseDownEvent, SharedString};
+use gpui::{canvas, div, point, prelude::*, px, rgb, rgba, Context, Hsla, MouseButton, MouseDownEvent, PathBuilder, SharedString};
 use rustedtask_core::{
-    analysis::{all_time_year_bars, compute_analysis, last_7_days_bars, level_for_count, month_week_bars, year_month_bars, AnalysisResult, BarDatum},
+    analysis::{compute_analysis, level_for_count, status_counts_between, AnalysisResult},
     model::MonthData,
     storage,
 };
@@ -53,7 +52,7 @@ impl Render for DayTooltip {
             .rounded(u(6.))
             .bg(rgb(self.bg))
             .border_1()
-            .border_color(rgb(self.border))
+            .border_color(rgba(self.border))
             .text_size(u(11.))
             .font_weight(gpui::FontWeight::BOLD)
             .text_color(rgb(self.text_color))
@@ -66,6 +65,51 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     let first_next = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap();
     let first_this = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
     (first_next - first_this).num_days() as u32
+}
+
+/// A filled pie of `(value, color)` slices, clockwise from 12 o'clock. Each
+/// slice is a polygon fan (one vertex per 2°), which stays smooth at any zoom
+/// without fiddling with SVG-style arc flags. All-zero data draws one solid
+/// `empty_color` disc.
+fn pie_chart(slices: &[(u32, u32)], empty_color: u32) -> gpui::Canvas<()> {
+    let slices = slices.to_vec();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let total: u32 = slices.iter().map(|s| s.0).sum();
+            let r = f32::from(bounds.size.width.min(bounds.size.height)) / 2.0;
+            let c = bounds.center();
+            let wedge = |start: f32, end: f32| {
+                let mut b = PathBuilder::fill();
+                b.move_to(c);
+                let steps = (((end - start).to_degrees() / 2.0).ceil() as usize).max(1);
+                for i in 0..=steps {
+                    let a = start + (end - start) * i as f32 / steps as f32;
+                    b.line_to(point(c.x + px(r * a.cos()), c.y + px(r * a.sin())));
+                }
+                b.close();
+                b.build().ok()
+            };
+            let top = -std::f32::consts::FRAC_PI_2;
+            if total == 0 {
+                if let Some(p) = wedge(top, top + std::f32::consts::TAU) {
+                    window.paint_path(p, Hsla::from(rgb(empty_color)));
+                }
+                return;
+            }
+            let mut angle = top;
+            for &(value, color) in &slices {
+                if value == 0 {
+                    continue;
+                }
+                let sweep = std::f32::consts::TAU * value as f32 / total as f32;
+                if let Some(p) = wedge(angle, angle + sweep) {
+                    window.paint_path(p, Hsla::from(rgb(color)));
+                }
+                angle += sweep;
+            }
+        },
+    )
 }
 
 /// Loads every month on disk plus the current month (even if it has no file
@@ -118,16 +162,6 @@ impl AnalysisPageView {
         cx.notify();
     }
 
-    fn bars(&self) -> Vec<BarDatum> {
-        let today = chrono::Local::now().date_naive();
-        match self.range {
-            RangeKind::Weekly => last_7_days_bars(&self.analysis.done_tasks),
-            RangeKind::Monthly => month_week_bars(&self.analysis.done_tasks, today.year(), today.month()),
-            RangeKind::Yearly => year_month_bars(&self.analysis.done_tasks, today.year()),
-            RangeKind::AllTime => all_time_year_bars(&self.analysis.done_tasks),
-        }
-    }
-
     // --- small UI helpers --------------------------------------------------
 
     fn panel(&self, palette: &Palette, title: &str) -> gpui::Div {
@@ -159,28 +193,6 @@ impl AnalysisPageView {
             .child(div().text_size(u(10.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(palette.text_muted)).child(label.to_string()))
     }
 
-    fn bar_row(&self, label: String, value: String, fraction: f32, fill: u32, palette: &Palette) -> gpui::Div {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(u(6.))
-            .mb(u(5.))
-            .child(div().w(u(66.)).flex_shrink_0().text_size(u(11.)).text_color(rgb(palette.text_muted)).child(label))
-            .child(
-                div()
-                    .flex_1()
-                    .h(u(9.))
-                    .rounded_full()
-                    .bg(rgb(palette.bg_sunken))
-                    .border_1()
-                    .border_color(rgba(palette.border_soft))
-                    .overflow_hidden()
-                    .child(div().h_full().rounded_full().bg(rgb(fill)).w(gpui::relative(fraction.clamp(0., 1.)))),
-            )
-            .child(div().w(u(22.)).flex_shrink_0().text_size(u(11.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(palette.text)).child(value))
-    }
-
     fn render_heatmap(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let (year, month) = self.heatmap_view;
         const MONTHS_FULL: [&str; 12] = [
@@ -189,6 +201,9 @@ impl AnalysisPageView {
         ];
         const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         const LEVEL_FRACTION: [f32; 5] = [0.0, 0.3, 0.55, 0.78, 1.0];
+        /// Heatmap cell size and gap, in `u` units (cells were 30 before 0.3).
+        const CELL: f32 = 40.;
+        const GAP: f32 = 3.;
 
         let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
         let start_offset = first.weekday().num_days_from_sunday();
@@ -259,18 +274,21 @@ impl AnalysisPageView {
             *pending_by_date.entry(t.date.clone()).or_insert(0) += 1;
         }
 
-        let mut weekday_row = div().flex().flex_row().gap(u(3.));
+        // Exactly 7 cells (+ 6 gaps) wide, so the grid always wraps into weeks
+        // under the weekday labels instead of filling the card's width.
+        let grid_w = u(7. * CELL + 6. * GAP);
+        let mut weekday_row = div().flex().flex_row().gap(u(GAP)).w(grid_w);
         for w in WEEKDAYS {
             weekday_row = weekday_row.child(
-                div().w(u(30.)).flex().items_center().justify_center().text_size(u(10.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(palette.text_muted)).child(w),
+                div().w(u(CELL)).flex().items_center().justify_center().text_size(u(10.)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(palette.text_muted)).child(w),
             );
         }
 
-        let mut grid = div().flex().flex_row().flex_wrap().gap(u(3.));
+        let mut grid = div().flex().flex_row().flex_wrap().gap(u(GAP)).w(grid_w);
         for cell in cells {
             match cell {
                 None => {
-                    grid = grid.child(div().w(u(30.)).h(u(30.)));
+                    grid = grid.child(div().w(u(CELL)).h(u(CELL)));
                 }
                 Some((day, count)) => {
                     let level = level_for_count(count).max(0) as usize;
@@ -285,8 +303,8 @@ impl AnalysisPageView {
                     grid = grid.child(
                         div()
                             .id(SharedString::from(date_key.clone()))
-                            .w(u(30.))
-                            .h(u(30.))
+                            .w(u(CELL))
+                            .h(u(CELL))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -310,7 +328,79 @@ impl AnalysisPageView {
             .flex()
             .flex_col()
             .child(header)
-            .child(div().id("heatmap-scroll").overflow_x_scroll().flex().flex_col().gap(u(3.)).child(weekday_row).child(grid))
+            .child(div().id("heatmap-scroll").overflow_x_scroll().flex().flex_col().items_center().gap(u(GAP)).child(weekday_row).child(grid))
+    }
+
+    /// Inclusive `Task::date` window for the selected range tab ("This Week"
+    /// is the last 7 days, ending today). `None` = open-ended.
+    fn range_bounds(&self) -> (Option<NaiveDate>, Option<NaiveDate>) {
+        let today = chrono::Local::now().date_naive();
+        match self.range {
+            RangeKind::Weekly => (Some(today - chrono::Duration::days(6)), Some(today)),
+            RangeKind::Monthly => {
+                let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+                let last = NaiveDate::from_ymd_opt(today.year(), today.month(), days_in_month(today.year(), today.month())).unwrap();
+                (Some(first), Some(last))
+            }
+            RangeKind::Yearly => (NaiveDate::from_ymd_opt(today.year(), 1, 1), NaiveDate::from_ymd_opt(today.year(), 12, 31)),
+            RangeKind::AllTime => (None, None),
+        }
+    }
+
+    /// Completed / pending / total cards plus a completed-vs-pending pie, for
+    /// the tasks scheduled within the selected range.
+    fn render_range_summary(&self, palette: &Palette) -> impl IntoElement {
+        let (from, to) = self.range_bounds();
+        let (done, pending) = status_counts_between(&self.analysis.all_tasks, from, to);
+        let total = done + pending;
+        let pct = |n: u32| if total == 0 { 0 } else { ((n as f32 / total as f32) * 100.0).round() as u32 };
+
+        let cards = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(u(6.))
+            .child(self.stat_tile(done.to_string(), "Completed", palette.success, palette))
+            .child(self.stat_tile(pending.to_string(), "Pending", palette.danger, palette))
+            .child(self.stat_tile(total.to_string(), "Total", palette.text, palette));
+
+        let legend_item = |color: u32, text: String, palette: &Palette| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(u(6.))
+                .text_size(u(12.))
+                .text_color(rgb(palette.text))
+                .child(div().size(u(10.)).rounded_full().bg(rgb(color)))
+                .child(text)
+        };
+        let legend = if total == 0 {
+            div().text_size(u(12.)).text_color(rgb(palette.text_muted)).child("No tasks scheduled in this period.")
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(u(5.))
+                .child(legend_item(palette.success, format!("Completed: {done} ({}%)", pct(done)), palette))
+                .child(legend_item(palette.danger, format!("Pending: {pending} ({}%)", pct(pending)), palette))
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(u(10.))
+            .child(cards)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(u(16.))
+                    .child(pie_chart(&[(done, palette.success), (pending, palette.danger)], palette.bg_sunken).size(u(120.)).flex_shrink_0())
+                    .child(legend),
+            )
     }
 
     fn render_priority_breakdown(&self, palette: &Palette) -> impl IntoElement {
@@ -382,7 +472,10 @@ impl Render for AnalysisPageView {
             .child(self.stat_tile(a.total_pending.to_string(), "Still pending", palette.danger, &palette))
             .child(self.stat_tile(format!("{}%", (a.completion_rate * 100.0).round()), "Completion rate", palette.text, &palette));
 
-        let hero_section = palette.neo_raised(div()).flex().flex_col().p(u(10.)).gap(u(8.)).child(hero_stats).child(self.render_heatmap(&palette, cx));
+        // Flush with the window edges and borderless, like the board's date
+        // bar; the heatmap gets its own card below it.
+        let hero_strip = div().px(u(8.)).py(u(8.)).bg(rgb(palette.bg_elevated)).child(hero_stats);
+        let heatmap_card = palette.neo_raised(div()).flex().flex_col().p(u(10.)).child(self.render_heatmap(&palette, cx));
 
         let mut range_tabs = div().flex().flex_row().gap(u(4.));
         for r in RangeKind::ALL {
@@ -405,24 +498,16 @@ impl Render for AnalysisPageView {
             );
         }
 
-        let bars = self.bars();
-        let range_total: u32 = bars.iter().map(|b| b.value).sum();
-        let max_bar = bars.iter().map(|b| b.value).max().unwrap_or(0).max(1);
-        let mut bar_chart = div().flex().flex_col();
-        for bar in &bars {
-            bar_chart = bar_chart.child(self.bar_row(bar.label.clone(), bar.value.to_string(), bar.value as f32 / max_bar as f32, palette.accent, &palette));
-        }
-
         let charts_grid = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .gap(u(6.))
             .child(
-                self.panel(&palette, &format!("Tasks completed · {} ({range_total})", self.range.label()))
+                self.panel(&palette, &format!("Tasks · {}", self.range.label()))
                     .flex_1()
-                    .min_w(u(220.))
-                    .child(bar_chart),
+                    .min_w(u(260.))
+                    .child(div().mt(u(6.)).child(self.render_range_summary(&palette))),
             )
             .child(
                 self.panel(&palette, "Priority breakdown (all tasks)")
@@ -431,25 +516,23 @@ impl Render for AnalysisPageView {
                     .child(self.render_priority_breakdown(&palette)),
             );
 
-        let done_plus_pending = (a.total_done + a.total_pending).max(1) as f32;
-        let snapshot = self
-            .panel(&palette, "Snapshot")
-            .child(self.bar_row("Avg priority".to_string(), format!("{:.1}", a.avg_priority), (a.avg_priority / 10.0) as f32, palette.accent, &palette))
-            .child(self.bar_row("Done".to_string(), a.total_done.to_string(), a.total_done as f32 / done_plus_pending, palette.success, &palette))
-            .child(self.bar_row("Pending".to_string(), a.total_pending.to_string(), a.total_pending as f32 / done_plus_pending, palette.danger, &palette));
-
         div()
             .id("analysis-page")
             .size_full()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(u(6.))
-            .p(u(4.))
             .bg(rgb(palette.bg))
-            .child(hero_section)
-            .child(range_tabs)
-            .child(charts_grid)
-            .child(snapshot)
+            .child(hero_strip)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(u(6.))
+                    .p(u(4.))
+                    .child(heatmap_card)
+                    .child(range_tabs)
+                    .child(charts_grid),
+            )
     }
 }

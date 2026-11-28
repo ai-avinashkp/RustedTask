@@ -229,6 +229,25 @@ fn all_time_year_bars_from(done_tasks: &[Task], current_year: i32) -> Vec<BarDat
     by_year.into_iter().map(|(y, v)| BarDatum { label: y.to_string(), value: v }).collect()
 }
 
+/// (completed, pending) among tasks *scheduled* (by `Task::date`) within
+/// `from..=to`; `None` leaves that end open. Feeds the analysis page's
+/// completed / pending / total cards and pie chart.
+pub fn status_counts_between(tasks: &[Task], from: Option<NaiveDate>, to: Option<NaiveDate>) -> (u32, u32) {
+    let mut done = 0;
+    let mut pending = 0;
+    for t in tasks {
+        let Ok(date) = NaiveDate::parse_from_str(&t.date, "%Y-%m-%d") else { continue };
+        if from.is_some_and(|f| date < f) || to.is_some_and(|e| date > e) {
+            continue;
+        }
+        match t.status {
+            TaskStatus::Done => done += 1,
+            TaskStatus::Pending => pending += 1,
+        }
+    }
+    (done, pending)
+}
+
 fn days_in_month(year: i32, month: u32) -> u32 {
     let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
     let first_of_next = NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap();
@@ -325,6 +344,7 @@ mod tests {
         let months = vec![MonthData {
             year: 2026,
             month: 1,
+            applied_templates: Default::default(),
             tasks: vec![
                 task(1, TaskStatus::Pending, None),
                 task(10, TaskStatus::Pending, None),
@@ -347,6 +367,7 @@ mod tests {
         let months = vec![MonthData {
             year: 2026,
             month: 1,
+            applied_templates: Default::default(),
             tasks: vec![task(5, TaskStatus::Done, None)],
         }];
         let result = compute_analysis(&months);
@@ -387,6 +408,20 @@ mod tests {
     fn all_time_year_bars_falls_back_to_current_year_when_empty() {
         let bars = all_time_year_bars_from(&[], 2026);
         assert_eq!(bars, vec![BarDatum { label: "2026".into(), value: 0 }]);
+    }
+
+    #[test]
+    fn status_counts_between_filters_by_scheduled_date() {
+        let mut a = task(5, TaskStatus::Done, Some("2026-01-20T00:00:00.000Z"));
+        a.date = "2026-01-05".into();
+        let mut b = task(5, TaskStatus::Pending, None);
+        b.date = "2026-01-06".into();
+        let mut c = task(5, TaskStatus::Pending, None);
+        c.date = "2026-02-01".into();
+        let tasks = vec![a, b, c];
+        assert_eq!(status_counts_between(&tasks, Some(d("2026-01-01")), Some(d("2026-01-31"))), (1, 1));
+        assert_eq!(status_counts_between(&tasks, None, None), (1, 2));
+        assert_eq!(status_counts_between(&tasks, Some(d("2026-01-06")), None), (0, 2));
     }
 
     #[test]

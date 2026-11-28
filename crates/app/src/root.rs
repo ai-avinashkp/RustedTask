@@ -160,28 +160,13 @@ impl RootView {
             .text_size(u(13.))
             .font_weight(gpui::FontWeight::BOLD)
             .text_color(rgb(palette.text))
-            .hover(move |s| s.bg(rgba(palette.border_soft)))
             .child(label.to_string());
-        palette.hover_outline(btn, palette.accent)
+        palette.hover_fill_outline(btn, palette.border_soft, palette.accent)
     }
 
     fn top_bar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let zoom_pct = (cx.global::<AppSettings>().0.zoom * 100.0).round() as i64;
         let is_dark = cx.global::<AppSettings>().0.theme == Theme::Dark;
-
-        let brand = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(u(6.))
-            .child(div().size(u(9.)).rounded(u(3.)).bg(rgb(palette.accent)))
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                    .text_size(u(13.5))
-                    .text_color(rgb(palette.text))
-                    .child("RustedTask"),
-            );
 
         let nav_tab = |label: &'static str, page: Page, current: Page, palette: &Palette, cx: &mut Context<Self>| {
             let selected = page == current;
@@ -258,7 +243,8 @@ impl RootView {
             .bg(rgb(palette.bg_elevated))
             .border_b_1()
             .border_color(rgba(palette.border_soft))
-            .child(div().flex().flex_row().items_center().gap(u(14.)).child(brand).child(nav_tabs))
+            // The app name lives in the native title bar (see main.rs).
+            .child(nav_tabs)
             .child(controls)
     }
 

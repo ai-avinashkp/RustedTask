@@ -1,17 +1,19 @@
 //! `TasksStore` — GPUI entity mirroring the current app's `store/tasks.tsx`.
 //! Owns the selected date, the tasks for the currently-loaded month, and
 //! lazily loads a new month's file only when the selected date crosses into
-//! it (same "ensureMonthLoaded" behavior as the Solid store).
+//! it (same "ensureMonthLoaded" behavior as the Solid store). Also owns the
+//! user's default tasks (`TaskTemplate`s) and adds the daily ones to today.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::Context;
 use rustedtask_core::{
-    model::{MonthData, Task, TaskStatus},
+    model::{MonthData, Task, TaskStatus, TaskTemplate},
     storage,
 };
 
-fn today_key() -> String {
+pub fn today_key() -> String {
     chrono::Local::now().date_naive().format("%Y-%m-%d").to_string()
 }
 
@@ -44,16 +46,31 @@ pub struct TasksStore {
     pub selected_date: String,
     pub tasks: Vec<Task>,
     pub loaded_month_key: String,
+    /// The loaded month's record of which daily defaults each day already got.
+    applied_templates: BTreeMap<String, Vec<String>>,
+    pub templates: Vec<TaskTemplate>,
     pub load_error: Option<String>,
 }
 
 impl TasksStore {
-    /// Loads the month containing today and selects today.
+    /// Loads the month containing today, selects today, and adds any daily
+    /// default tasks today doesn't have yet.
     pub fn load_today(_cx: &mut Context<Self>) -> Self {
         let selected_date = today_key();
-        let mut store =
-            TasksStore { selected_date, tasks: Vec::new(), loaded_month_key: String::new(), load_error: None };
+        let mut store = TasksStore {
+            selected_date,
+            tasks: Vec::new(),
+            loaded_month_key: String::new(),
+            applied_templates: BTreeMap::new(),
+            templates: Vec::new(),
+            load_error: None,
+        };
+        match storage::load_templates() {
+            Ok(t) => store.templates = t,
+            Err(e) => store.load_error = Some(e),
+        }
         store.ensure_month_loaded();
+        store.apply_daily_templates();
         store
     }
 
@@ -66,6 +83,7 @@ impl TasksStore {
         match storage::load_month(year, month) {
             Ok(data) => {
                 self.tasks = data.tasks;
+                self.applied_templates = data.applied_templates;
                 self.loaded_month_key = key;
                 self.load_error = None;
             }
@@ -76,6 +94,7 @@ impl TasksStore {
     pub fn set_selected_date(&mut self, date_key: String, cx: &mut Context<Self>) {
         self.selected_date = date_key;
         self.ensure_month_loaded();
+        self.apply_daily_templates();
         cx.notify();
     }
 
@@ -106,16 +125,21 @@ impl TasksStore {
             .unwrap_or(0)
     }
 
-    fn persist(&mut self, cx: &mut Context<Self>) {
+    fn save_month(&mut self) {
         let (year, month) = year_month_from_date_key(&self.selected_date);
-        let data = MonthData { year, month, tasks: self.tasks.clone() };
+        let data = MonthData { year, month, tasks: self.tasks.clone(), applied_templates: self.applied_templates.clone() };
         if let Err(e) = storage::save_month(&data) {
             self.load_error = Some(e);
         }
+    }
+
+    fn persist(&mut self, cx: &mut Context<Self>) {
+        self.save_month();
         cx.notify();
     }
 
-    pub fn add_task(&mut self, title: String, time_pill: String, end_time_pill: String, priority: u8, color: String, cx: &mut Context<Self>) {
+    /// Appends a pending task to the selected date (no save).
+    fn push_task(&mut self, title: String, time_pill: String, end_time_pill: String, priority: u8, color: String) {
         let task = Task {
             id: new_task_id(),
             title,
@@ -130,6 +154,10 @@ impl TasksStore {
             done_at: None,
         };
         self.tasks.push(task);
+    }
+
+    pub fn add_task(&mut self, title: String, time_pill: String, end_time_pill: String, priority: u8, color: String, cx: &mut Context<Self>) {
+        self.push_task(title, time_pill, end_time_pill, priority, color);
         self.persist(cx);
     }
 
@@ -184,6 +212,86 @@ impl TasksStore {
                 t.order = order as i64;
             }
         }
+        self.persist(cx);
+    }
+
+    // --- default tasks ------------------------------------------------------
+
+    /// Adds every daily default task that today hasn't received yet. Runs only
+    /// while today is the selected day — so browsing past or future days never
+    /// back-fills them — and each one is recorded in `applied_templates`, so a
+    /// daily task the user deletes or edits isn't re-added on the next launch.
+    fn apply_daily_templates(&mut self) {
+        let today = today_key();
+        if self.selected_date != today || self.loaded_month_key.is_empty() {
+            return;
+        }
+        let applied = self.applied_templates.get(&today).cloned().unwrap_or_default();
+        let due: Vec<TaskTemplate> = self.templates.iter().filter(|t| t.daily && !applied.contains(&t.id)).cloned().collect();
+        if due.is_empty() {
+            return;
+        }
+        for t in &due {
+            self.push_task(t.title.clone(), t.time_pill.clone(), t.end_time_pill.clone(), t.priority, t.color.clone());
+        }
+        self.applied_templates.entry(today).or_default().extend(due.into_iter().map(|t| t.id));
+        self.save_month();
+    }
+
+    fn save_templates(&mut self) {
+        if let Err(e) = storage::save_templates(&self.templates) {
+            self.load_error = Some(e);
+        }
+    }
+
+    pub fn add_template(&mut self, title: String, time_pill: String, end_time_pill: String, priority: u8, color: String, daily: bool, cx: &mut Context<Self>) {
+        self.templates.push(TaskTemplate { id: new_task_id(), title, time_pill, end_time_pill, priority, color, daily });
+        self.save_templates();
+        self.apply_daily_templates();
+        cx.notify();
+    }
+
+    pub fn update_template(
+        &mut self,
+        id: &str,
+        title: String,
+        time_pill: String,
+        end_time_pill: String,
+        color: String,
+        daily: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(t) = self.templates.iter_mut().find(|t| t.id == id) {
+            t.title = title;
+            t.time_pill = time_pill;
+            t.end_time_pill = end_time_pill;
+            t.color = color;
+            t.daily = daily;
+        }
+        self.save_templates();
+        self.apply_daily_templates();
+        cx.notify();
+    }
+
+    pub fn set_template_daily(&mut self, id: &str, daily: bool, cx: &mut Context<Self>) {
+        if let Some(t) = self.templates.iter_mut().find(|t| t.id == id) {
+            t.daily = daily;
+        }
+        self.save_templates();
+        self.apply_daily_templates();
+        cx.notify();
+    }
+
+    pub fn delete_template(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.templates.retain(|t| t.id != id);
+        self.save_templates();
+        cx.notify();
+    }
+
+    /// The Default tasks dialog's "+ Add": puts a copy on the selected day.
+    pub fn add_template_to_selected_date(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(t) = self.templates.iter().find(|t| t.id == id).cloned() else { return };
+        self.push_task(t.title, t.time_pill, t.end_time_pill, t.priority, t.color);
         self.persist(cx);
     }
 }

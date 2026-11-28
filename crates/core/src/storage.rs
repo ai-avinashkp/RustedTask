@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::model::{MonthData, Settings, WindowState};
+use crate::model::{MonthData, Settings, TaskTemplate, WindowState};
 
 pub fn storage_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -35,11 +35,11 @@ pub fn month_file(year: i32, month: u32) -> Result<PathBuf, String> {
 
 fn read_month_file(path: &Path, year: i32, month: u32) -> Result<MonthData, String> {
     if !path.exists() {
-        return Ok(MonthData { year, month, tasks: vec![] });
+        return Ok(MonthData::empty(year, month));
     }
     let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
     if content.trim().is_empty() {
-        return Ok(MonthData { year, month, tasks: vec![] });
+        return Ok(MonthData::empty(year, month));
     }
     serde_json::from_str(&content).map_err(|e| e.to_string())
 }
@@ -130,6 +130,29 @@ pub fn save_settings(settings: &Settings) -> Result<(), String> {
     fs::write(&path, content).map_err(|e| e.to_string())
 }
 
+fn templates_file() -> Result<PathBuf, String> {
+    Ok(storage_dir()?.join("templates.json"))
+}
+
+/// The user's default tasks. A missing or empty file means none yet.
+pub fn load_templates() -> Result<Vec<TaskTemplate>, String> {
+    let path = templates_file()?;
+    if !path.exists() {
+        return Ok(vec![]);
+    }
+    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    if content.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    serde_json::from_str(&content).map_err(|e| e.to_string())
+}
+
+pub fn save_templates(templates: &[TaskTemplate]) -> Result<(), String> {
+    let path = templates_file()?;
+    let content = serde_json::to_string_pretty(templates).map_err(|e| e.to_string())?;
+    atomic_write(&path, &content)
+}
+
 fn window_state_file() -> Result<PathBuf, String> {
     Ok(storage_dir()?.join("window-state.json"))
 }
@@ -196,7 +219,7 @@ mod tests {
         let _guard = SERIAL.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("2026-05.json");
-        let data = MonthData { year: 2026, month: 5, tasks: vec![sample_task("t1", 0)] };
+        let data = MonthData { tasks: vec![sample_task("t1", 0)], ..MonthData::empty(2026, 5) };
         let content = serde_json::to_string_pretty(&data).unwrap();
         atomic_write(&path, &content).unwrap();
         assert!(path.exists());
@@ -237,5 +260,23 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.theme, crate::model::Theme::Light);
         assert_eq!(s.zoom, 1.0);
+        assert_eq!(s.date_step, crate::model::DateStep::Day);
+    }
+
+    #[test]
+    fn settings_from_0_2_0_without_date_step_still_parse() {
+        let s: Settings = serde_json::from_str(r#"{"theme":"dark","zoom":1.2}"#).unwrap();
+        assert_eq!(s.date_step, crate::model::DateStep::Day);
+    }
+
+    #[test]
+    fn month_without_applied_templates_round_trips_unchanged() {
+        // Older files have no "appliedTemplates" key, and an empty map is not
+        // written back, so untouched months keep their exact old shape.
+        let data = MonthData::empty(2026, 1);
+        let json = serde_json::to_string(&data).unwrap();
+        assert!(!json.contains("appliedTemplates"));
+        let back: MonthData = serde_json::from_str(r#"{"year":2026,"month":1,"tasks":[]}"#).unwrap();
+        assert_eq!(back, data);
     }
 }

@@ -82,6 +82,14 @@ impl Palette {
         el.hover(move |s| s.border_color(gpui::rgb(color)))
     }
 
+    /// `hover_outline` plus a hover background tint. GPUI allows only one
+    /// `.hover()` per element (a second one panics in debug builds and
+    /// silently replaces the first in release), so elements that want both
+    /// must set them together here rather than chaining two calls.
+    pub fn hover_fill_outline(&self, el: Div, fill: u32, color: u32) -> Div {
+        el.hover(move |s| s.bg(rgba(fill)).border_color(gpui::rgb(color)))
+    }
+
     /// `.neo-inset` — sunken surface (hero stat tiles). GPUI's `BoxShadow` has
     /// no CSS `inset` flag, so this drops the shadow entirely rather than
     /// faking one; the sunken background + border still reads as recessed.

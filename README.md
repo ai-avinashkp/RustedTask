@@ -11,22 +11,26 @@ A fast, portable daily kanban task tracker for the desktop, written in Rust with
 
 ## Screenshots
 
-![Daily board with the date stepper and Today's task / Done columns](screenshots/board-empty-day.png)
-*The daily board: step between days with ‹ / ›, or click the date to open the calendar.*
+![Daily board with the date bar, the Day / Week / Month / Year step selector, and completed tasks](screenshots/board-completed-tasks.png)
+*The daily board: ‹ / › step by a day, week, month or year; completed tasks keep their color and time range.*
 
-![Board showing three completed tasks with colored cards and time ranges](screenshots/board-completed-tasks.png)
-*Completed tasks move to Done, keeping their color and start–end time.*
+![Default tasks dialog listing a daily and a one-off default task](screenshots/default-tasks.png)
+*Default tasks: add one to the selected day with + Add, or tick Daily to have it appear in Today's task every day.*
 
-![Analysis page with streaks, a monthly heatmap and charts](screenshots/analysis-dashboard.png)
-*Analysis: streaks, completion rate, a monthly heatmap, and weekly / monthly / yearly breakdowns.*
+![Analysis page with headline stats and the monthly heatmap](screenshots/analysis-dashboard.png)
+*Analysis: streaks, completion rate and a monthly completion heatmap.*
+
+![Completed, pending and total cards with a pie chart for the selected period](screenshots/analysis-range-summary.png)
+*Completed / pending / total for this week, month, year or all time, with a pie chart and the priority breakdown.*
 
 ## Features
 
 - **Daily board**: two columns, *Today's task* and *Done*, for the selected date.
 - **Drag and drop**: reorder cards within a column, or drag across columns to mark done or reopen (with a confirm).
 - **Tasks**: title, start and end time, and one of eight card colors.
-- **Date navigation**: ‹ / › arrows step one day; the calendar popover marks days that have tasks.
-- **Analysis page**: current and longest streak, completion rate, monthly heatmap, completions by week, month, year or all time, and a priority breakdown.
+- **Default tasks**: save tasks you do often and add them to any day in one click. Mark one *Daily* and it is added to Today's task automatically each day (deleting it for a day keeps it deleted).
+- **Date navigation**: ‹ / › step by a day, week, month or year (your choice is remembered); the calendar popover marks days that have tasks.
+- **Analysis page**: current and longest streak, completion rate, monthly heatmap, completed / pending / total with a pie chart for this week, month, year or all time, and a priority breakdown.
 - **Light and dark themes**, plus zoom that scales the whole UI.
 - **Remembers its window**: size and position are restored on the next launch.
 - **Portable**: all data sits in plain JSON next to the executable. No account, no cloud, no telemetry.
@@ -53,7 +57,8 @@ RustedTask keeps everything in a `storage\` folder beside `RustedTask.exe`:
 
 ```
 storage/
-├── settings.json        # theme, zoom
+├── settings.json        # theme, zoom, date step
+├── templates.json       # your default tasks
 ├── window-state.json    # last window size / position
 └── tasks/
     └── 2026-11.json     # one file per month

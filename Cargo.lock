@@ -4492,7 +4492,7 @@ dependencies = [
 
 [[package]]
 name = "rustedtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "gpui",
@@ -4503,7 +4503,7 @@ dependencies = [
 
 [[package]]
 name = "rustedtask-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde",

@@ -4,9 +4,11 @@
 
 use std::collections::HashSet;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Months, NaiveDate};
 use gpui::{anchored, deferred, div, point, prelude::*, px, rgb, rgba, Context, Corner, MouseButton, MouseDownEvent};
+use rustedtask_core::model::DateStep;
 
+use crate::settings::AppSettings;
 use crate::theme::{u, Palette};
 use crate::views::board::TaskBoardView;
 
@@ -17,6 +19,30 @@ const MONTHS_FULL: [&str; 12] = [
     "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
     "December",
 ];
+
+/// Hover hint on the ‹ / › arrows naming the current step ("Next week").
+struct StepTooltip {
+    text: String,
+    bg: u32,
+    fg: u32,
+    border: u32,
+}
+
+impl Render for StepTooltip {
+    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(u(8.))
+            .py(u(4.))
+            .rounded(u(6.))
+            .bg(rgb(self.bg))
+            .border_1()
+            .border_color(rgba(self.border))
+            .text_size(u(11.))
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(rgb(self.fg))
+            .child(self.text.clone())
+    }
+}
 
 struct DayCell {
     label: u32,
@@ -121,18 +147,35 @@ impl TaskBoardView {
         }
     }
 
-    /// The ‹ / › arrows beside the trigger: step the selected date by whole
-    /// days. If the popover is open its grid follows the new date's month.
-    fn shift_selected_date(&mut self, delta_days: i64, cx: &mut Context<Self>) {
+    /// The ‹ / › arrows beside the trigger: step the selected date one unit
+    /// (`direction` is -1 or 1) of the chosen `DateStep`. Month/year steps
+    /// clamp to the last day of a shorter month (Jan 31 → Feb 28). If the
+    /// popover is open its grid follows the new date's month.
+    fn shift_selected_date(&mut self, direction: i32, cx: &mut Context<Self>) {
         let selected = self.store.read(cx).selected_date.clone();
         let Ok(d) = NaiveDate::parse_from_str(&selected, "%Y-%m-%d") else { return };
-        let Some(next) = d.checked_add_signed(chrono::Duration::days(delta_days)) else { return };
+        let step = cx.global::<AppSettings>().0.date_step;
+        let next = match step {
+            DateStep::Day => d.checked_add_signed(chrono::Duration::days(direction as i64)),
+            DateStep::Week => d.checked_add_signed(chrono::Duration::days(7 * direction as i64)),
+            DateStep::Month | DateStep::Year => {
+                let months = Months::new(if step == DateStep::Month { 1 } else { 12 });
+                if direction < 0 { d.checked_sub_months(months) } else { d.checked_add_months(months) }
+            }
+        };
+        let Some(next) = next else { return };
         if self.date_picker_open {
             self.date_picker_view = (next.year(), next.month());
             self.ensure_month_dots_loaded(next.year(), next.month());
         }
         let store = self.store.clone();
         store.update(cx, |s, cx| s.set_selected_date(next.format("%Y-%m-%d").to_string(), cx));
+        cx.notify();
+    }
+
+    fn set_date_step(&mut self, step: DateStep, cx: &mut Context<Self>) {
+        cx.update_global::<AppSettings, _>(|s, _| s.0.date_step = step);
+        let _ = rustedtask_core::storage::save_settings(&cx.global::<AppSettings>().0);
         cx.notify();
     }
 
@@ -174,15 +217,71 @@ impl TaskBoardView {
             )
         };
 
-        let day_arrow = |glyph: &'static str, delta: i64, palette: &Palette, cx: &mut Context<Self>| {
-            raised_btn(palette).px(u(9.)).child(glyph).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.shift_selected_date(delta, cx);
-                }),
-            )
+        let current_step = cx.global::<AppSettings>().0.date_step;
+        let step_noun = match current_step {
+            DateStep::Day => "day",
+            DateStep::Week => "week",
+            DateStep::Month => "month",
+            DateStep::Year => "year",
         };
+
+        let day_arrow = |glyph: &'static str, direction: i32, palette: &Palette, cx: &mut Context<Self>| {
+            raised_btn(palette)
+                .id(if direction < 0 { "date-prev" } else { "date-next" })
+                .px(u(9.))
+                .child(glyph)
+                .tooltip({
+                    let text = format!("{} {step_noun}", if direction < 0 { "Previous" } else { "Next" });
+                    let (bg, fg, border) = (palette.bg_elevated, palette.text, palette.border_contrast);
+                    move |_, cx| cx.new(|_| StepTooltip { text: text.clone(), bg, fg, border }).into()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.shift_selected_date(direction, cx);
+                    }),
+                )
+        };
+
+        // Segmented Day / Week / Month / Year control choosing what the
+        // arrows step by. Persisted in settings.json.
+        let mut step_picker = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .p(u(2.))
+            .gap(u(2.))
+            .rounded(u(8.))
+            .bg(rgb(palette.bg_sunken))
+            .border_1()
+            .border_color(rgba(palette.border_soft));
+        for (label, step) in [("Day", DateStep::Day), ("Week", DateStep::Week), ("Month", DateStep::Month), ("Year", DateStep::Year)] {
+            let selected = step == current_step;
+            let seg = div()
+                .px(u(7.))
+                .py(u(3.))
+                .rounded(u(6.))
+                .cursor_pointer()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .text_size(u(11.5))
+                .font_weight(gpui::FontWeight::BOLD)
+                .when(selected, |d| d.bg(rgb(palette.accent)).text_color(rgb(0xffffff)))
+                .when(!selected, |d| d.text_color(rgb(palette.text_muted)))
+                .child(label);
+            step_picker = step_picker.child(
+                palette
+                    .hover_outline(seg, if selected { palette.text } else { palette.accent })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.set_date_step(step, cx);
+                        }),
+                    ),
+            );
+        }
 
         let trigger = raised_btn(palette)
             .px(u(10.))
@@ -279,7 +378,7 @@ impl TaskBoardView {
                 if is_selected {
                     day_el = palette.hover_outline(day_el.bg(rgb(palette.accent)), palette.text);
                 } else {
-                    day_el = palette.hover_outline(day_el.hover(move |s| s.bg(rgba(palette.border_soft))), palette.accent);
+                    day_el = palette.hover_fill_outline(day_el, palette.border_soft, palette.accent);
                 }
                 day_el = day_el.child(cell.label.to_string()).when(has_dot, |d| {
                     d.child(div().size(u(4.)).rounded_full().bg(if is_selected { rgb(0xffffff) } else { rgb(palette.accent) }))
@@ -321,5 +420,6 @@ impl TaskBoardView {
             .child(day_arrow("‹", -1, palette, cx))
             .child(div().relative().child(trigger).children(popover))
             .child(day_arrow("›", 1, palette, cx))
+            .child(step_picker)
     }
 }
