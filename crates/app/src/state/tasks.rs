@@ -42,6 +42,11 @@ fn year_month_from_date_key(date_key: &str) -> (i32, u32) {
     (year, month)
 }
 
+/// One past the highest `order` in `date`'s `status` column — i.e. "append".
+fn next_order_in(tasks: &[Task], date: &str, status: TaskStatus) -> i64 {
+    tasks.iter().filter(|t| t.date == date && t.status == status).map(|t| t.order).max().map_or(0, |m| m + 1)
+}
+
 pub struct TasksStore {
     pub selected_date: String,
     pub tasks: Vec<Task>,
@@ -117,12 +122,7 @@ impl TasksStore {
     }
 
     fn next_order(&self, status: TaskStatus) -> i64 {
-        self.tasks_for_date()
-            .filter(|t| t.status == status)
-            .map(|t| t.order)
-            .max()
-            .map(|m| m + 1)
-            .unwrap_or(0)
+        next_order_in(&self.tasks, &self.selected_date, status)
     }
 
     fn save_month(&mut self) {
@@ -156,14 +156,32 @@ impl TasksStore {
         self.tasks.push(task);
     }
 
-    pub fn add_task(&mut self, title: String, time_pill: String, end_time_pill: String, priority: u8, color: String, cx: &mut Context<Self>) {
-        self.push_task(title, time_pill, end_time_pill, priority, color);
-        self.persist(cx);
+    /// Runs `f` on the task list of `date_key`'s month and saves it: the
+    /// loaded month when that's the one, otherwise that month's file directly
+    /// (so a task can be scheduled on any day without switching the board).
+    fn with_month_of(&mut self, date_key: &str, f: impl FnOnce(&mut Vec<Task>)) {
+        let (year, month) = year_month_from_date_key(date_key);
+        if storage::month_key(year, month) == self.loaded_month_key {
+            f(&mut self.tasks);
+            self.save_month();
+            return;
+        }
+        match storage::load_month(year, month) {
+            Ok(mut data) => {
+                f(&mut data.tasks);
+                if let Err(e) = storage::save_month(&data) {
+                    self.load_error = Some(e);
+                }
+            }
+            Err(e) => self.load_error = Some(e),
+        }
     }
 
-    pub fn update_task(
+    /// Adds a pending task on `date` (any day, defaulting in the UI to the
+    /// selected one), at the end of that day's pending column.
+    pub fn add_task(
         &mut self,
-        id: &str,
+        date: String,
         title: String,
         time_pill: String,
         end_time_pill: String,
@@ -171,14 +189,61 @@ impl TasksStore {
         color: String,
         cx: &mut Context<Self>,
     ) {
-        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+        let task = Task {
+            id: new_task_id(),
+            title,
+            date: date.clone(),
+            time_pill,
+            end_time_pill,
+            priority,
+            color,
+            status: TaskStatus::Pending,
+            order: 0,
+            created_at: now_iso(),
+            done_at: None,
+        };
+        self.with_month_of(&date, |tasks| {
+            let mut task = task;
+            task.order = next_order_in(tasks, &task.date, TaskStatus::Pending);
+            tasks.push(task);
+        });
+        cx.notify();
+    }
+
+    /// Edits a task on the selected day. A changed `date` moves it to the end
+    /// of the same-status column on the new day, across month files if needed.
+    pub fn update_task(
+        &mut self,
+        id: &str,
+        date: String,
+        title: String,
+        time_pill: String,
+        end_time_pill: String,
+        priority: u8,
+        color: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.tasks.iter().position(|t| t.id == id) else { return };
+        {
+            let t = &mut self.tasks[pos];
             t.title = title;
             t.time_pill = time_pill;
             t.end_time_pill = end_time_pill;
             t.priority = priority;
             t.color = color;
         }
-        self.persist(cx);
+        if self.tasks[pos].date != date {
+            let mut moved = self.tasks.remove(pos);
+            self.save_month();
+            moved.date = date.clone();
+            self.with_month_of(&date, |tasks| {
+                moved.order = next_order_in(tasks, &moved.date, moved.status);
+                tasks.push(moved);
+            });
+        } else {
+            self.save_month();
+        }
+        cx.notify();
     }
 
     pub fn delete_task(&mut self, id: &str, cx: &mut Context<Self>) {

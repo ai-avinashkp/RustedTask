@@ -36,11 +36,16 @@ pub struct Palette {
     pub danger: u32,
     pub success: u32,
     pub pill_bg: u32,
+    /// The 3px lines between the big borderless panels (board columns,
+    /// analysis sections). Shown as the parent's background through a gap.
+    pub divider: u32,
 }
 
 pub const RADIUS_LG: f32 = 22.0;
 pub const RADIUS_MD: f32 = 16.0;
 pub const RADIUS_SM: f32 = 10.0;
+/// Width of the divider lines between big panels.
+pub const DIVIDER_PX: f32 = 3.0;
 
 fn double_shadow(light: u32, dark: u32, offset: f32, blur: f32) -> Vec<BoxShadow> {
     let light: Hsla = rgba(light).into();
@@ -136,6 +141,7 @@ impl Palette {
                 danger: 0xe0466a,
                 success: 0x2fac6c,
                 pill_bg: 0xd7dded,
+                divider: 0xc3cbda,
             },
             Theme::Dark => Palette {
                 bg: 0x1b1b1b,
@@ -152,6 +158,7 @@ impl Palette {
                 danger: 0xff7d97,
                 success: 0x5fe3a0,
                 pill_bg: 0x2c2c2c,
+                divider: 0x3a3a3a,
             },
         }
     }

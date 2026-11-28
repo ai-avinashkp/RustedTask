@@ -6,11 +6,14 @@ use gpui::{
     actions, div, prelude::*, px, rgb, rgba, Context, CursorStyle, Entity, FocusHandle, Focusable, MouseButton,
     MouseDownEvent, Window, WindowBounds,
 };
-use rustedtask_core::{model::Theme, storage};
+use rustedtask_core::{
+    model::{DateStep, Theme},
+    storage,
+};
 
 use crate::settings::{clamp_zoom, AppSettings, BASE_REM_PX, ZOOM_STEP};
 use crate::state::TasksStore;
-use crate::theme::{u, Palette};
+use crate::theme::{u, Palette, DIVIDER_PX};
 use crate::views::analysis::AnalysisPageView;
 use crate::views::board::TaskBoardView;
 
@@ -136,6 +139,12 @@ impl RootView {
         cx.notify();
     }
 
+    fn set_date_step(&mut self, step: DateStep, cx: &mut Context<Self>) {
+        cx.update_global::<AppSettings, _>(|s, _| s.0.date_step = step);
+        self.persist(cx);
+        cx.notify();
+    }
+
     fn toggle_theme(&mut self, _: &ToggleTheme, _window: &mut Window, cx: &mut Context<Self>) {
         cx.update_global::<AppSettings, _>(|s, _| {
             s.0.theme = match s.0.theme {
@@ -193,6 +202,43 @@ impl RootView {
             .child(nav_tab("Tasks", Page::Tasks, self.page, palette, cx))
             .child(nav_tab("Analysis", Page::Analysis, self.page, palette, cx));
 
+        // Segmented Day / Week / Month / Year control choosing how far the
+        // board's ‹ / › date arrows step. Only meaningful on the Tasks page.
+        let step_picker = (self.page == Page::Tasks).then(|| {
+            let current = cx.global::<AppSettings>().0.date_step;
+            let mut picker = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .p(u(2.))
+                .gap(u(2.))
+                .rounded(u(8.))
+                .bg(rgb(palette.bg_sunken))
+                .border_1()
+                .border_color(rgba(palette.border_soft));
+            for (label, step) in [("Day", DateStep::Day), ("Week", DateStep::Week), ("Month", DateStep::Month), ("Year", DateStep::Year)] {
+                let selected = step == current;
+                let seg = div()
+                    .px(u(7.))
+                    .py(u(3.))
+                    .rounded(u(6.))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .text_size(u(11.5))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .when(selected, |d| d.bg(rgb(palette.accent)).text_color(rgb(0xffffff)))
+                    .when(!selected, |d| d.text_color(rgb(palette.text_muted)))
+                    .child(label);
+                picker = picker.child(
+                    palette
+                        .hover_outline(seg, if selected { palette.text } else { palette.accent })
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.set_date_step(step, cx))),
+                );
+            }
+            picker
+        });
+
         let zoom_indicator = div()
             .min_w(u(34.))
             .text_size(u(11.))
@@ -241,10 +287,10 @@ impl RootView {
             .px(u(8.))
             .py(u(5.))
             .bg(rgb(palette.bg_elevated))
-            .border_b_1()
-            .border_color(rgba(palette.border_soft))
+            .border_b(px(DIVIDER_PX))
+            .border_color(rgb(palette.divider))
             // The app name lives in the native title bar (see main.rs).
-            .child(nav_tabs)
+            .child(div().flex().flex_row().items_center().gap(u(10.)).child(nav_tabs).children(step_picker))
             .child(controls)
     }
 

@@ -44,6 +44,36 @@ impl Render for StepTooltip {
     }
 }
 
+/// What a calendar popover's month arrows, day/Today clicks and ✕ do. Plain
+/// fn pointers (they're `Copy`) so each listener can capture its own.
+#[derive(Clone, Copy)]
+pub(super) struct CalendarHandlers {
+    pub shift: fn(&mut TaskBoardView, i32, &mut Context<TaskBoardView>),
+    pub pick: fn(&mut TaskBoardView, String, &mut Context<TaskBoardView>),
+    pub close: fn(&mut TaskBoardView, &mut Context<TaskBoardView>),
+}
+
+/// "Sat, Nov 28, 2026" for a `YYYY-MM-DD` key (the key itself if malformed).
+pub(super) fn date_label(key: &str) -> String {
+    NaiveDate::parse_from_str(key, "%Y-%m-%d")
+        .map(|d| {
+            format!(
+                "{}, {} {}, {}",
+                WEEKDAYS[d.weekday().num_days_from_sunday() as usize],
+                MONTHS_SHORT[d.month0() as usize],
+                d.day(),
+                d.year()
+            )
+        })
+        .unwrap_or_else(|_| key.to_string())
+}
+
+/// (year, month) one `delta` months away from `view`.
+pub(super) fn shift_month(view: (i32, u32), delta: i32) -> (i32, u32) {
+    let total = view.0 * 12 + view.1 as i32 - 1 + delta;
+    (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32)
+}
+
 struct DayCell {
     label: u32,
     key: String,
@@ -57,7 +87,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     (first_next - first_this).num_days() as u32
 }
 
-fn today_key() -> String {
+pub(super) fn today_key() -> String {
     chrono::Local::now().date_naive().format("%Y-%m-%d").to_string()
 }
 
@@ -108,25 +138,15 @@ impl TaskBoardView {
     }
 
     fn shift_picker_month(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let (year, month) = self.date_picker_view;
-        let mut mi = month as i32 - 1 + delta;
-        let mut y = year;
-        while mi < 0 {
-            mi += 12;
-            y -= 1;
-        }
-        while mi > 11 {
-            mi -= 12;
-            y += 1;
-        }
-        self.date_picker_view = (y, (mi + 1) as u32);
-        self.ensure_month_dots_loaded(y, (mi + 1) as u32);
+        let (y, m) = shift_month(self.date_picker_view, delta);
+        self.date_picker_view = (y, m);
+        self.ensure_month_dots_loaded(y, m);
         cx.notify();
     }
 
     /// Lazily fetches task-dot data for a month other than the one the board
     /// has already loaded live — mirrors the popover's own `createEffect`.
-    fn ensure_month_dots_loaded(&mut self, year: i32, month: u32) {
+    pub(super) fn ensure_month_dots_loaded(&mut self, year: i32, month: u32) {
         let key = rustedtask_core::storage::month_key(year, month);
         if self.month_dots_cache.contains_key(&key) {
             return;
@@ -173,17 +193,154 @@ impl TaskBoardView {
         cx.notify();
     }
 
-    fn set_date_step(&mut self, step: DateStep, cx: &mut Context<Self>) {
-        cx.update_global::<AppSettings, _>(|s, _| s.0.date_step = step);
-        let _ = rustedtask_core::storage::save_settings(&cx.global::<AppSettings>().0);
-        cx.notify();
-    }
-
     fn select_date(&mut self, key: String, cx: &mut Context<Self>) {
         self.date_picker_open = false;
         let store = self.store.clone();
         store.update(cx, |s, cx| s.set_selected_date(key, cx));
         cx.notify();
+    }
+
+    fn close_date_picker(&mut self, cx: &mut Context<Self>) {
+        self.date_picker_open = false;
+        cx.notify();
+    }
+
+    /// The month-grid popover, shared by the date bar and the task dialog's
+    /// date field; `handlers` say what browsing, picking and ✕ do for each.
+    pub(super) fn calendar_popover(
+        &self,
+        id: &'static str,
+        view: (i32, u32),
+        selected: &str,
+        handlers: CalendarHandlers,
+        offset_y: f32,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (year, month) = view;
+        let selected = selected.to_string();
+        let today = today_key();
+        let CalendarHandlers { shift, pick, close } = handlers;
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .mb(u(6.))
+            .child(self.icon_btn("‹", palette.text, palette).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| shift(this, -1, cx)),
+            ))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_size(u(12.5))
+                    .text_color(rgb(palette.text))
+                    .child(format!("{} {}", MONTHS_FULL[(month - 1) as usize], year)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(u(4.))
+                    .child(self.icon_btn("›", palette.text, palette).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| shift(this, 1, cx)),
+                    ))
+                    // The only way (besides the trigger, a pick, or Escape)
+                    // to dismiss the popover — outside clicks leave it open.
+                    .child(self.icon_btn("✕", palette.text_muted, palette).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| close(this, cx)),
+                    )),
+            );
+
+        let mut weekday_row = div().flex().flex_row();
+        for w in WEEKDAYS {
+            weekday_row = weekday_row.child(
+                div()
+                    .w(gpui::relative(1. / 7.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(u(10.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(palette.text_muted))
+                    .child(w),
+            );
+        }
+
+        let mut grid = div().flex().flex_col();
+        let mut row = div().flex().flex_row();
+        for (i, cell) in build_cells(year, month).into_iter().enumerate() {
+            let is_today = cell.key == today;
+            let is_selected = cell.key == selected;
+            let has_dot = self.has_task_on(&cell.key, cx);
+            let key_for_click = cell.key.clone();
+
+            let mut day_el = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(u(2.))
+                .py(u(4.))
+                .cursor_pointer()
+                .rounded(u(6.))
+                .text_size(u(11.5))
+                .when(cell.muted, |d| d.opacity(0.4))
+                .border_1()
+                .border_color(if is_today && !is_selected { rgb(palette.accent).into() } else { gpui::transparent_black() })
+                .text_color(if is_selected { rgb(0xffffff) } else { rgb(palette.text) });
+            if is_selected {
+                day_el = palette.hover_outline(day_el.bg(rgb(palette.accent)), palette.text);
+            } else {
+                day_el = palette.hover_fill_outline(day_el, palette.border_soft, palette.accent);
+            }
+            day_el = day_el.child(cell.label.to_string()).when(has_dot, |d| {
+                d.child(div().size(u(4.)).rounded_full().bg(if is_selected { rgb(0xffffff) } else { rgb(palette.accent) }))
+            });
+            day_el = day_el.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    pick(this, key_for_click.clone(), cx)
+                }),
+            );
+
+            // Explicit 7-cell week rows: seven `relative(1/7)` slots in one
+            // wrapping row round to just over 100%, so the 7th wrapped and
+            // every week shifted a column.
+            row = row.child(div().flex_1().min_w(px(0.)).child(day_el));
+            if i % 7 == 6 {
+                grid = grid.child(row);
+                row = div().flex().flex_row();
+            }
+        }
+
+        let footer = div().flex().justify_center().mt(u(6.)).child(
+            self.neo_btn("Today", false, palette)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| pick(this, today_key(), cx))),
+        );
+
+        let panel = palette
+            .neo_raised(div())
+            .id(id)
+            .w(u(230.))
+            .max_w(gpui::relative(0.92))
+            .max_h(u(280.))
+            .overflow_y_scroll()
+            .p(u(10.))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(header)
+            .child(weekday_row)
+            .child(grid)
+            .child(footer);
+
+        deferred(anchored().anchor(Corner::TopLeft).snap_to_window().offset(point(px(0.), px(offset_y))).child(panel))
     }
 
     pub(super) fn render_date_picker(
@@ -192,17 +349,7 @@ impl TaskBoardView {
         selected_date: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let label = NaiveDate::parse_from_str(selected_date, "%Y-%m-%d")
-            .map(|d| {
-                format!(
-                    "{}, {} {}, {}",
-                    WEEKDAYS[d.weekday().num_days_from_sunday() as usize],
-                    MONTHS_SHORT[d.month0() as usize],
-                    d.day(),
-                    d.year()
-                )
-            })
-            .unwrap_or_else(|_| selected_date.to_string());
+        let label = date_label(selected_date);
 
         let raised_btn = |palette: &Palette| {
             palette.hover_outline(
@@ -217,8 +364,9 @@ impl TaskBoardView {
             )
         };
 
-        let current_step = cx.global::<AppSettings>().0.date_step;
-        let step_noun = match current_step {
+        // The arrows' step (Day / Week / Month / Year) is chosen in the top
+        // bar (`root.rs`); the tooltip names it.
+        let step_noun = match cx.global::<AppSettings>().0.date_step {
             DateStep::Day => "day",
             DateStep::Week => "week",
             DateStep::Month => "month",
@@ -244,45 +392,6 @@ impl TaskBoardView {
                 )
         };
 
-        // Segmented Day / Week / Month / Year control choosing what the
-        // arrows step by. Persisted in settings.json.
-        let mut step_picker = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .p(u(2.))
-            .gap(u(2.))
-            .rounded(u(8.))
-            .bg(rgb(palette.bg_sunken))
-            .border_1()
-            .border_color(rgba(palette.border_soft));
-        for (label, step) in [("Day", DateStep::Day), ("Week", DateStep::Week), ("Month", DateStep::Month), ("Year", DateStep::Year)] {
-            let selected = step == current_step;
-            let seg = div()
-                .px(u(7.))
-                .py(u(3.))
-                .rounded(u(6.))
-                .cursor_pointer()
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .text_size(u(11.5))
-                .font_weight(gpui::FontWeight::BOLD)
-                .when(selected, |d| d.bg(rgb(palette.accent)).text_color(rgb(0xffffff)))
-                .when(!selected, |d| d.text_color(rgb(palette.text_muted)))
-                .child(label);
-            step_picker = step_picker.child(
-                palette
-                    .hover_outline(seg, if selected { palette.text } else { palette.accent })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.set_date_step(step, cx);
-                        }),
-                    ),
-            );
-        }
-
         let trigger = raised_btn(palette)
             .px(u(10.))
             .border_color(if self.date_picker_open { rgb(palette.accent) } else { rgba(palette.border_contrast) })
@@ -296,120 +405,12 @@ impl TaskBoardView {
             );
 
         let popover = self.date_picker_open.then(|| {
-            let (year, month) = self.date_picker_view;
-            let selected = selected_date.to_string();
-            let today = today_key();
-
-            let header = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .mb(u(6.))
-                .child(self.icon_btn("‹", palette.text, palette).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _, cx| this.shift_picker_month(-1, cx)),
-                ))
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_size(u(12.5))
-                        .text_color(rgb(palette.text))
-                        .child(format!("{} {}", MONTHS_FULL[(month - 1) as usize], year)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(u(4.))
-                        .child(self.icon_btn("›", palette.text, palette).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, _, cx| this.shift_picker_month(1, cx)),
-                        ))
-                        // The only way (besides the trigger, a pick, or Escape)
-                        // to dismiss the popover — outside clicks leave it open.
-                        .child(self.icon_btn("✕", palette.text_muted, palette).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                this.date_picker_open = false;
-                                cx.notify();
-                            }),
-                        )),
-                );
-
-            let mut weekday_row = div().flex().flex_row();
-            for w in WEEKDAYS {
-                weekday_row = weekday_row.child(
-                    div()
-                        .w(gpui::relative(1. / 7.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(u(10.))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(palette.text_muted))
-                        .child(w),
-                );
-            }
-
-            let mut grid = div().flex().flex_row().flex_wrap();
-            for cell in build_cells(year, month) {
-                let is_today = cell.key == today;
-                let is_selected = cell.key == selected;
-                let has_dot = self.has_task_on(&cell.key, cx);
-                let key_for_click = cell.key.clone();
-
-                let mut day_el = div()
-                    .w(gpui::relative(1. / 7.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(u(2.))
-                    .py(u(4.))
-                    .cursor_pointer()
-                    .rounded(u(6.))
-                    .text_size(u(11.5))
-                    .when(cell.muted, |d| d.opacity(0.4))
-                    .border_1()
-                    .border_color(if is_today && !is_selected { rgb(palette.accent).into() } else { gpui::transparent_black() })
-                    .text_color(if is_selected { rgb(0xffffff) } else { rgb(palette.text) });
-                if is_selected {
-                    day_el = palette.hover_outline(day_el.bg(rgb(palette.accent)), palette.text);
-                } else {
-                    day_el = palette.hover_fill_outline(day_el, palette.border_soft, palette.accent);
-                }
-                day_el = day_el.child(cell.label.to_string()).when(has_dot, |d| {
-                    d.child(div().size(u(4.)).rounded_full().bg(if is_selected { rgb(0xffffff) } else { rgb(palette.accent) }))
-                });
-                day_el = day_el.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select_date(key_for_click.clone(), cx)),
-                );
-
-                grid = grid.child(day_el);
-            }
-
-            let footer = div().flex().justify_center().mt(u(6.)).child(
-                self.neo_btn("Today", false, palette)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, cx| this.select_date(today_key(), cx))),
-            );
-
-            let panel = palette
-                .neo_raised(div())
-                .id("date-picker-panel")
-                .w(u(230.)).max_w(gpui::relative(0.92))
-                .max_h(u(280.))
-                .overflow_y_scroll()
-                .p(u(10.))
-                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .child(header)
-                .child(weekday_row)
-                .child(grid)
-                .child(footer);
-
-            deferred(anchored().anchor(Corner::TopLeft).snap_to_window().offset(point(px(0.), px(30.))).child(panel))
+            let handlers = CalendarHandlers {
+                shift: |this, delta, cx| this.shift_picker_month(delta, cx),
+                pick: |this, key, cx| this.select_date(key, cx),
+                close: |this, cx| this.close_date_picker(cx),
+            };
+            self.calendar_popover("date-picker-panel", self.date_picker_view, selected_date, handlers, 30., palette, cx)
         });
 
         div()
@@ -420,6 +421,5 @@ impl TaskBoardView {
             .child(day_arrow("‹", -1, palette, cx))
             .child(div().relative().child(trigger).children(popover))
             .child(day_arrow("›", 1, palette, cx))
-            .child(step_picker)
     }
 }

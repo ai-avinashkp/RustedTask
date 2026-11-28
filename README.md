@@ -27,10 +27,10 @@ A fast, portable daily kanban task tracker for the desktop, written in Rust with
 
 - **Daily board**: two columns, *Today's task* and *Done*, for the selected date.
 - **Drag and drop**: reorder cards within a column, or drag across columns to mark done or reopen (with a confirm).
-- **Tasks**: title, start and end time, and one of eight card colors.
+- **Tasks**: title, date, start and end time, and one of eight card colors. Pick any day from the calendar in the task dialog (it defaults to the day you're viewing) to plan ahead; editing the date moves the task.
 - **Default tasks**: save tasks you do often and add them to any day in one click. Mark one *Daily* and it is added to Today's task automatically each day (deleting it for a day keeps it deleted).
-- **Date navigation**: ‹ / › step by a day, week, month or year (your choice is remembered); the calendar popover marks days that have tasks.
-- **Analysis page**: current and longest streak, completion rate, monthly heatmap, completed / pending / total with a pie chart for this week, month, year or all time, and a priority breakdown.
+- **Date navigation**: ‹ / › step by a day, week, month or year (chosen next to the Analysis tab and remembered); the calendar popover marks days that have tasks.
+- **Analysis page**: current and longest streak, completion rate, monthly heatmap, completed / pending / total with a pie chart for this week, month, year or all time, and a priority breakdown. Only tasks up to today count, so planned future tasks don't show as pending.
 - **Light and dark themes**, plus zoom that scales the whole UI.
 - **Remembers its window**: size and position are restored on the next launch.
 - **Portable**: all data sits in plain JSON next to the executable. No account, no cloud, no telemetry.

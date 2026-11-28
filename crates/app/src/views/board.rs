@@ -3,7 +3,7 @@
 //! the non-drag mark-done/reopen confirms, and drag-and-drop reordering
 //! (within a column, and across columns feeding the same confirm dialogs).
 
-use chrono::Datelike;
+use chrono::{Datelike, NaiveDate};
 use gpui::{
     anchored, deferred, div, point, prelude::*, px, rgb, rgba, Context, Corner, CursorStyle, DragMoveEvent, Entity,
     MouseButton, MouseDownEvent, SharedString, Window,
@@ -13,7 +13,8 @@ use rustedtask_core::model::{Task, TaskStatus, TaskTemplate, PRESET_COLORS};
 use crate::settings::AppSettings;
 use crate::state::TasksStore;
 use crate::text_field::TextField;
-use crate::theme::{hex_to_rgb, u, Palette};
+use crate::theme::{hex_to_rgb, u, Palette, DIVIDER_PX};
+use crate::views::date_picker::{date_label, shift_month, CalendarHandlers};
 use crate::views::task_card::task_card;
 
 gpui::actions!(board, [CloseOverlay, SubmitOnEnter]);
@@ -104,6 +105,11 @@ struct TaskDialogState {
     /// `editing_id` then names a template, and the "Repeat daily" toggle shows.
     is_template: bool,
     daily: bool,
+    /// Day the task goes on (`YYYY-MM-DD`); unused for default tasks.
+    date: String,
+    /// The date field's calendar popover, and the month it is showing.
+    date_open: bool,
+    date_view: (i32, u32),
 }
 
 impl TaskDialogState {
@@ -138,6 +144,7 @@ impl TaskDialogState {
     /// Closes every time dropdown (both slots) — called before opening one,
     /// so at most one popover is ever showing at a time.
     fn close_all_time_dropdowns(&mut self) {
+        self.date_open = false;
         self.hour_open = false;
         self.minute_open = false;
         self.meridiem_open = false;
@@ -251,10 +258,15 @@ impl TaskBoardView {
         editing_id: Option<String>,
         is_template: bool,
         seed: Option<(&str, &str, &str, u8, &str, bool)>,
+        date: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let palette = self.palette(cx);
+        // New tasks default to the day the board is showing (today unless
+        // you've navigated); edits keep the task's own day.
+        let date = date.unwrap_or_else(|| self.store.read(cx).selected_date.clone());
+        let date_view = NaiveDate::parse_from_str(&date, "%Y-%m-%d").map(|d| (d.year(), d.month())).unwrap_or(self.date_picker_view);
         let (title, start, end, priority, color, daily) =
             seed.unwrap_or(("", "09:00 AM", "", 5, PRESET_COLORS[0], false));
         let (hour, minute_idx, is_pm) = parse_time_pill(start);
@@ -289,27 +301,69 @@ impl TaskBoardView {
             end_meridiem_open: false,
             is_template,
             daily,
+            date,
+            date_open: false,
+            date_view,
         });
+        // Opened from a mouse-down: without this the root view's focus
+        // tracking runs afterwards in the same click and takes focus back, so
+        // typing did nothing until the title field was clicked.
+        window.prevent_default();
         window.focus(&focus_handle);
         cx.notify();
     }
 
     fn open_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_dialog(None, false, None, window, cx);
+        self.open_dialog(None, false, None, None, window, cx);
     }
 
     fn open_edit_task(&mut self, task: &Task, window: &mut Window, cx: &mut Context<Self>) {
         let seed = (task.title.as_str(), task.time_pill.as_str(), task.end_time_pill.as_str(), task.priority, task.color.as_str(), false);
-        self.open_dialog(Some(task.id.clone()), false, Some(seed), window, cx);
+        self.open_dialog(Some(task.id.clone()), false, Some(seed), Some(task.date.clone()), window, cx);
     }
 
     fn open_new_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_dialog(None, true, None, window, cx);
+        self.open_dialog(None, true, None, None, window, cx);
     }
 
     fn open_edit_template(&mut self, t: &TaskTemplate, window: &mut Window, cx: &mut Context<Self>) {
         let seed = (t.title.as_str(), t.time_pill.as_str(), t.end_time_pill.as_str(), t.priority, t.color.as_str(), t.daily);
-        self.open_dialog(Some(t.id.clone()), true, Some(seed), window, cx);
+        self.open_dialog(Some(t.id.clone()), true, Some(seed), None, window, cx);
+    }
+
+    // --- the dialog's date field --------------------------------------------
+
+    fn toggle_dialog_calendar(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.dialog else { return };
+        let open = !d.date_open;
+        d.close_all_time_dropdowns();
+        d.date_open = open;
+        let (y, m) = d.date_view;
+        self.ensure_month_dots_loaded(y, m);
+        cx.notify();
+    }
+
+    fn shift_dialog_month(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.dialog else { return };
+        d.date_view = shift_month(d.date_view, delta);
+        let (y, m) = d.date_view;
+        self.ensure_month_dots_loaded(y, m);
+        cx.notify();
+    }
+
+    fn pick_dialog_date(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(d) = &mut self.dialog {
+            d.date = key;
+            d.date_open = false;
+        }
+        cx.notify();
+    }
+
+    fn close_dialog_calendar(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = &mut self.dialog {
+            d.date_open = false;
+        }
+        cx.notify();
     }
 
     fn close_dialog(&mut self, cx: &mut Context<Self>) {
@@ -327,10 +381,12 @@ impl TaskBoardView {
         let time_pill = dialog.time_pill(TimeSlot::Start);
         let end_time_pill = dialog.time_pill(TimeSlot::End);
         let store = self.store.clone();
-        let (priority, color, daily) = (dialog.priority, dialog.color, dialog.daily);
+        let (priority, color, daily, date) = (dialog.priority, dialog.color, dialog.daily, dialog.date);
+        // The task may land in a month the date-bar calendar has cached dots for.
+        self.month_dots_cache.clear();
         match (dialog.is_template, dialog.editing_id) {
-            (false, Some(id)) => store.update(cx, |s, cx| s.update_task(&id, title, time_pill, end_time_pill, priority, color, cx)),
-            (false, None) => store.update(cx, |s, cx| s.add_task(title, time_pill, end_time_pill, priority, color, cx)),
+            (false, Some(id)) => store.update(cx, |s, cx| s.update_task(&id, date, title, time_pill, end_time_pill, priority, color, cx)),
+            (false, None) => store.update(cx, |s, cx| s.add_task(date, title, time_pill, end_time_pill, priority, color, cx)),
             (true, Some(id)) => store.update(cx, |s, cx| s.update_template(&id, title, time_pill, end_time_pill, color, daily, cx)),
             (true, None) => store.update(cx, |s, cx| s.add_template(title, time_pill, end_time_pill, priority, color, daily, cx)),
         }
@@ -387,7 +443,7 @@ impl TaskBoardView {
     /// the task dialog / whichever confirm is showing, then the date picker.
     fn handle_close_overlay(&mut self, _: &CloseOverlay, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(d) = &mut self.dialog {
-            if d.hour_open || d.minute_open || d.meridiem_open || d.end_hour_open || d.end_minute_open || d.end_meridiem_open {
+            if d.date_open || d.hour_open || d.minute_open || d.meridiem_open || d.end_hour_open || d.end_minute_open || d.end_meridiem_open {
                 d.close_all_time_dropdowns();
                 cx.notify();
                 return;
@@ -764,8 +820,11 @@ impl TaskBoardView {
             list
         };
 
-        let column = palette.neo_raised(div());
-        column
+        // Borderless and flush: the 3px divider between the columns is the
+        // parent's background showing through the gap. The transparent 2px
+        // border only lights up (accent) while a card is dragged over it.
+        div()
+            .bg(rgb(palette.bg_elevated))
             .id(id)
             .flex_1()
             .min_w(u(0.))
@@ -774,7 +833,8 @@ impl TaskBoardView {
             .flex_col()
             .p(u(7.))
             .gap(u(5.))
-            .when(is_drag_over, |d| d.border_2().border_color(rgb(palette.accent)))
+            .border_2()
+            .border_color(if is_drag_over { rgb(palette.accent).into() } else { gpui::transparent_black() })
             .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DragPayload>, _, cx| {
                 if ev.bounds.contains(&ev.event.position) {
                     if this.drag_over_status != Some(status) {
@@ -1006,6 +1066,34 @@ impl TaskBoardView {
             (true, false) => "Add default",
             (_, true) => "Save changes",
         };
+        // Which day the task goes on: a trigger showing the date, opening the
+        // same calendar the date bar uses. Default tasks have no date.
+        let date_field = (!is_template).then(|| {
+            let trigger = self
+                .stepper_trigger(date_label(&dialog.date), dialog.date_open, palette)
+                .justify_start()
+                .px(u(10.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_dialog_calendar(cx);
+                    }),
+                );
+            let popover = dialog.date_open.then(|| {
+                let handlers = CalendarHandlers {
+                    shift: |this, delta, cx| this.shift_dialog_month(delta, cx),
+                    pick: |this, key, cx| this.pick_dialog_date(key, cx),
+                    close: |this, cx| this.close_dialog_calendar(cx),
+                };
+                self.calendar_popover("dialog-date-panel", dialog.date_view, &dialog.date, handlers, 32., palette, cx)
+            });
+            div()
+                .flex()
+                .flex_col()
+                .child(div().text_size(u(11.5)).font_weight(gpui::FontWeight::BOLD).text_color(rgb(palette.text_muted)).mb(u(3.)).child("DATE"))
+                .child(div().relative().flex().child(trigger).children(popover))
+        });
         let daily_row = is_template.then(|| {
             div()
                 .flex()
@@ -1076,6 +1164,7 @@ impl TaskBoardView {
                     )),
             )
             .child(div().flex().flex_col().child(field_label("Title", palette)).child(title_field))
+            .children(date_field)
             .child(
                 div()
                     .flex()
@@ -1244,7 +1333,8 @@ impl Render for TaskBoardView {
             .relative()
             .flex()
             .flex_col()
-            .bg(rgb(palette.bg))
+            .gap(px(DIVIDER_PX))
+            .bg(rgb(palette.divider))
             .on_action(cx.listener(Self::handle_close_overlay))
             .on_action(cx.listener(Self::handle_submit_on_enter))
             .child(toolbar)
@@ -1254,8 +1344,7 @@ impl Render for TaskBoardView {
                     .min_h(u(0.))
                     .flex()
                     .flex_row()
-                    .gap(u(5.))
-                    .p(u(4.))
+                    .gap(px(DIVIDER_PX))
                     .child(self.column("pending-col", "Today's task", TaskStatus::Pending, palette.accent, pending_refs, "No pending tasks. Add one to get started.", &palette, cx))
                     .child(self.column("done-col", "Done", TaskStatus::Done, palette.success, done_refs, "Nothing done yet this month.", &palette, cx)),
             );

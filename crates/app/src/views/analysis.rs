@@ -6,13 +6,13 @@
 use chrono::{Datelike, NaiveDate};
 use gpui::{canvas, div, point, prelude::*, px, rgb, rgba, Context, Hsla, MouseButton, MouseDownEvent, PathBuilder, SharedString};
 use rustedtask_core::{
-    analysis::{compute_analysis, level_for_count, status_counts_between, AnalysisResult},
+    analysis::{compute_analysis_until, level_for_count, status_counts_between, AnalysisResult},
     model::MonthData,
     storage,
 };
 
 use crate::settings::AppSettings;
-use crate::theme::{mix_color, u, Palette};
+use crate::theme::{mix_color, u, Palette, DIVIDER_PX};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum RangeKind {
@@ -136,8 +136,10 @@ impl AnalysisPageView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         cx.observe_global::<AppSettings>(|_, cx| cx.notify()).detach();
         let months = load_all_months();
-        let analysis = compute_analysis(&months);
         let today = chrono::Local::now().date_naive();
+        // Tasks planned for future days don't count (as pending or otherwise)
+        // until their day arrives.
+        let analysis = compute_analysis_until(&months, today);
         AnalysisPageView { analysis, range: RangeKind::Weekly, heatmap_view: (today.year(), today.month()) }
     }
 
@@ -164,9 +166,10 @@ impl AnalysisPageView {
 
     // --- small UI helpers --------------------------------------------------
 
+    /// A borderless section panel; big cards have no border (see `render`).
     fn panel(&self, palette: &Palette, title: &str) -> gpui::Div {
-        palette
-            .neo_raised(div())
+        div()
+            .bg(rgb(palette.bg_elevated))
             .flex()
             .flex_col()
             .p(u(10.))
@@ -475,9 +478,9 @@ impl Render for AnalysisPageView {
         // Flush with the window edges and borderless, like the board's date
         // bar; the heatmap gets its own card below it.
         let hero_strip = div().px(u(8.)).py(u(8.)).bg(rgb(palette.bg_elevated)).child(hero_stats);
-        let heatmap_card = palette.neo_raised(div()).flex().flex_col().p(u(10.)).child(self.render_heatmap(&palette, cx));
+        let heatmap_card = div().bg(rgb(palette.bg_elevated)).flex().flex_col().p(u(10.)).child(self.render_heatmap(&palette, cx));
 
-        let mut range_tabs = div().flex().flex_row().gap(u(4.));
+        let mut range_tabs = div().flex().flex_row().flex_wrap().gap(u(4.)).px(u(8.)).py(u(6.)).bg(rgb(palette.bg_elevated));
         for r in RangeKind::ALL {
             let selected = r == self.range;
             range_tabs = range_tabs.child(
@@ -502,7 +505,9 @@ impl Render for AnalysisPageView {
             .flex()
             .flex_row()
             .flex_wrap()
-            .gap(u(6.))
+            // Grows to fill the window when the page is shorter than it.
+            .flex_grow()
+            .gap(px(DIVIDER_PX))
             .child(
                 self.panel(&palette, &format!("Tasks · {}", self.range.label()))
                     .flex_1()
@@ -516,23 +521,19 @@ impl Render for AnalysisPageView {
                     .child(self.render_priority_breakdown(&palette)),
             );
 
+        // Every section is a borderless, edge-to-edge panel; the 3px dividers
+        // between them are this container's background showing through.
         div()
             .id("analysis-page")
             .size_full()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .bg(rgb(palette.bg))
+            .gap(px(DIVIDER_PX))
+            .bg(rgb(palette.divider))
             .child(hero_strip)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(u(6.))
-                    .p(u(4.))
-                    .child(heatmap_card)
-                    .child(range_tabs)
-                    .child(charts_grid),
-            )
+            .child(heatmap_card)
+            .child(range_tabs)
+            .child(charts_grid)
     }
 }

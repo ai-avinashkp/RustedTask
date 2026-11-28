@@ -42,6 +42,25 @@ fn parse_date_prefix(iso: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok()
 }
 
+/// `compute_analysis` over only the tasks scheduled on or before `today`, so
+/// tasks planned for future days don't count as pending yet. Tasks with no
+/// parseable date (very old files) are kept.
+pub fn compute_analysis_until(months: &[MonthData], today: NaiveDate) -> AnalysisResult {
+    let trimmed: Vec<MonthData> = months
+        .iter()
+        .map(|m| MonthData {
+            tasks: m
+                .tasks
+                .iter()
+                .filter(|t| NaiveDate::parse_from_str(&t.date, "%Y-%m-%d").map_or(true, |d| d <= today))
+                .cloned()
+                .collect(),
+            ..MonthData::empty(m.year, m.month)
+        })
+        .collect();
+    compute_analysis(&trimmed)
+}
+
 pub fn compute_analysis(months: &[MonthData]) -> AnalysisResult {
     let all_tasks = flatten_tasks(months);
     let done_tasks: Vec<Task> = all_tasks
@@ -408,6 +427,20 @@ mod tests {
     fn all_time_year_bars_falls_back_to_current_year_when_empty() {
         let bars = all_time_year_bars_from(&[], 2026);
         assert_eq!(bars, vec![BarDatum { label: "2026".into(), value: 0 }]);
+    }
+
+    #[test]
+    fn compute_analysis_until_ignores_future_tasks() {
+        let mut past = task(5, TaskStatus::Pending, None);
+        past.date = "2026-01-09".into();
+        let mut future = task(5, TaskStatus::Pending, None);
+        future.date = "2026-01-11".into();
+        let mut undated = task(5, TaskStatus::Pending, None);
+        undated.date = String::new();
+        let months = vec![MonthData { tasks: vec![past, future, undated], ..MonthData::empty(2026, 1) }];
+        let result = compute_analysis_until(&months, d("2026-01-10"));
+        assert_eq!(result.total_pending, 2);
+        assert_eq!(result.all_tasks.len(), 2);
     }
 
     #[test]
